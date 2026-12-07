@@ -31,7 +31,7 @@ def encoded_version_id(version):
     """ADR 0003: major, minor/patch as two digits, XenForo stability digit,
     level 0. A released id cannot be renumbered, so `-dev` encodes as stability
     1 (alpha) and a later stable build (7) sorts above it."""
-    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(-dev)?', version)
+    match = re.fullmatch(r'(\d+)\.(\d{1,2})\.(\d{1,2})(-dev)?', version)
     if not match:
         raise ValueError(f'version_string {version!r} is not MAJOR.MINOR.PATCH')
     major, minor, patch = (int(part) for part in match.group(1, 2, 3))
