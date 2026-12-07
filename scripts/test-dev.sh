@@ -36,7 +36,7 @@ chmod +x "$repo/scripts/check.sh" "$repo/scripts/dev.sh"
 touch "$repo/src/.qatmp/vendor/autoload.php"
 printf 'WEB_PORT=8080\n' > "$repo/.env.example"
 
-printf '{"version_id": 942, "version_string": "0.14.0"}\n' \
+printf '{"version_id": 140070, "version_string": "0.14.0"}\n' \
   > "$repo/addon-src/OpenCredits/Credits/addon.json"
 printf '{"ok": true}\n' > "$repo/addon-src/OpenCredits/Credits/_output/good.json"
 printf '<?php function good(): void {}\n' > "$repo/qa/tests/Unit/Good.php"
@@ -221,6 +221,16 @@ rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "artifacts step accepted broken JSON (rc=$rc)"
 rm -f "$repo/addon-src/OpenCredits/Credits/_output/bad.json"
+
+printf '{"version_id": 943, "version_string": "1.0.0"}\n' \
+  > "$repo/addon-src/OpenCredits/Credits/addon.json"
+set +e
+run_check artifacts >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "artifacts step accepted a version_id that does not encode (rc=$rc)"
+printf '{"version_id": 140070, "version_string": "0.14.0"}\n' \
+  > "$repo/addon-src/OpenCredits/Credits/addon.json"
 
 clear_logs
 run_check balance-writes >/dev/null || fail "balance-writes rejected a clean tree"

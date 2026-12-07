@@ -81,13 +81,10 @@ PHPStan) inside the `web` container. Inside it the addon is
 - Release: build from a clean/scratch install, run `xf-addon:validate-json`,
   `./scripts/dev.sh test all`, fresh-install + upgrade smokes, then tag/publish. See `docs/DEV.md`.
 
-## Deferred to the 1.0.0 cycle
+## Deferred to 1.x
 
-- Adopt XenForo's encoded version-ID convention
-  (`{major}{minor:02d}{patch:02d}{stability}{level}`) and plan the upgrade-path
-  migration; OpenCredits currently uses sequential IDs.
 - Adopt the `~~...~~` phrase-boundary marker convention (and consider migrating
-  existing strings) as part of the 1.0.0 i18n pass.
+  existing strings) as the first 1.x i18n task.
 
 ## XenForo skills
 
