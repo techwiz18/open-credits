@@ -171,6 +171,13 @@ docker compose exec -T web php /var/www/html/cmd.php xf-addon:build-release Open
 ./scripts/dev.sh fix-perms   # after every generator/import/upgrade
 ```
 
+Version IDs are encoded, not sequential:
+`{major}{minor:02d}{patch:02d}{stability}{level}` with stability `7`/level `0`
+for a stable release (`1.0.0` → `1000070`; `-dev` encodes as stability `1` so a
+later stable build sorts above it). Bump through that encoding, and name any new
+upgrade method `upgrade{encodedId}StepN`; `scripts/check-artifacts.py` enforces
+the arithmetic.
+
 ## AI agent guidance
 
 XenForo 2.3.10 ships `xf-dev:install-ai-agents`, which writes the upstream agent

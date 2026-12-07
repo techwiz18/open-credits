@@ -179,7 +179,7 @@ through the transaction service.
 **Shipped: inflation control** ([#8](../../issues/8)) — the last core economy
 epic: an on/off toggle plus a balance cap, a daily faucet limit, and
 demurrage/decay so admins can keep the money supply in check. This is the
-complete core scope; what remains is the 1.0 pass.
+complete core scope.
 
 **Extension points, not core** — interest/tax/paychecks ([#6](../../issues/6))
 and payments/shop ([#7](../../issues/7)) are deliberately not bundled. They fit
@@ -187,10 +187,10 @@ better as separate add-ons on the transaction service and the
 `oc_credits_adjust` event; see
 [Integrating other add-ons](#integrating-other-add-ons).
 
-**1.0 — the stability promise** — 1.0 adds no features. It commits to not
-breaking the documented API, event, options, permissions, routes or data within
-the whole 1.x line. The one pre-1.0 compatibility change is adopting XenForo's
-encoded version IDs with a tested upgrade path; phrase coverage and
+**Shipped: 1.0 — the stability promise** — 1.0 adds no features; it commits to
+not breaking the documented API, event, options, permissions, routes or data
+within the whole 1.x line. The one compatibility change was adopting XenForo's
+encoded version IDs, with a tested upgrade path; phrase coverage and
 phrase-boundary markers follow in 1.x. See
 [the 1.0 ADR](docs/adr/0003-what-1-0-promises.md).
 
