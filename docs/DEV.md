@@ -165,6 +165,8 @@ docker compose exec -T web php /var/www/html/cmd.php xf-addon:build-release Open
 #   Breaking (integrators)  - API, event, criteria, or stable-surface ids
 #   Behavior changes        - fixes that restore documented behaviour
 #   Fixes                   - everything else
+#   Lead with what an admin sees and does; keep versioning, upgrade steps
+#   and API detail in a short closing section, not the opening.
 # fresh-install smoke on a scratch copy, then upgrade smoke 0.9.x → current
 # (for pre-release 0.12 dev installs, also verify the 937 charge-key migration)
 # also confirm the Top credit holders widget renders when placed and a balance exists
