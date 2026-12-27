@@ -171,6 +171,29 @@ Covered today:
 - `AwardEligibilityTest` — banned, rejected, and disabled members earn nothing
   from any trigger, while valid and awaiting-approval members earn normally;
   ineligible members also leave no daily-claim marker behind.
+- `ListenerAwardTest` — the entity-event listener boundary: hidden threads and
+  replies, first-post skipping, approval transitions, hiding/re-approval
+  dedupe, visible resaves, threaded forum-node scope, counted/self reactions,
+  per-reactor dedupe across un-react/re-react, reaction node resolution, and
+  registration standing (active/unapproved vs banned/rejected/disabled) through
+  real entity saves.
+- `EarningTest` — the earning module's award entry points: locked-row standing
+  over a stale cached entity, context visibility/first-post defaults, forum and
+  group scope, shared daily caps (same-day only, excluding backfill rows) and
+  dedupe, cap/faucet clamping, award alert payload and gates, and the untouched
+  privileged `adjust()` standing bypass.
+- `DailyLoginTest` — daily login at `Transact::awardDailyLoginIfNeeded()`:
+  eligible award once per day, ineligible and registration-day members leave no
+  marker, already-claimed/already-awarded days pay nothing, cap-bound retry
+  same day, faucet-bound claim marker and retry skip, no active events,
+  secondary-currency paths, and the visitor listener delegating eligible and
+  registration-day members.
+- `EarningModuleTest` (unit) — the earning decision chain with stubs: context
+  defaults, hidden/first-post skips, scope and group loading, daily cap and
+  dedupe short-circuits, sentinel non-positive user ids, inflation request and
+  alert dispatch, refused-award silence, and the daily-login flow (locked-row
+  standing/register-day, fast path and in-lock recheck, eligible award, claim
+  marker verdicts, rollback).
 - `CreditEventTest` (unit) — the shared id-list decoder: comma-separated,
   JSON, and array inputs dedupe to the same list, so repeated ids cannot slip
   past the exact-duplicate guard.

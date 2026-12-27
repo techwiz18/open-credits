@@ -8,7 +8,8 @@ namespace OpenCredits\Credits\Service;
  * Earn takes partial credit (cap headroom / faucet remainder); redeem is
  * all-or-nothing (a capped code stays unused, never half-consumed), and both
  * verdicts come out of credited() so the two paths cannot drift. The
- * daily-claim verdict lives here too; only its DB write stays in Transact.
+ * daily-claim verdict lives here too; its DB write and locked-row eligibility
+ * check stay in Service/Earning.
  */
 class InflationClamp
 {
@@ -63,16 +64,15 @@ class InflationClamp
     }
 
     /**
-     * Whether a missed daily award leaves a claim marker. Pure: the visitor
-     * path calls this with what it already knows — whether anything was
-     * awarded, whether any event is configured, and whether the member may
-     * earn at all. A marker means "configured but clamped to zero", so later
-     * requests today skip the write transaction; anything else (nothing
-     * configured, ineligible member) leaves no marker behind.
+     * Whether a missed daily award leaves a claim marker. Pure: Service/Earning
+     * calls this after its locked-row standing and registration-day check,
+     * with what it already knows — whether anything was awarded and whether
+     * any event is configured. A marker means "configured but clamped to
+     * zero", so later requests today skip the write transaction.
      */
-    public static function shouldMarkClaimed(bool $awarded, bool $hasActiveEvents, bool $isEligible): bool
+    public static function shouldMarkClaimed(bool $awarded, bool $hasActiveEvents): bool
     {
-        return !$awarded && $hasActiveEvents && $isEligible;
+        return !$awarded && $hasActiveEvents;
     }
 
     /**

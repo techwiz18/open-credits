@@ -70,16 +70,13 @@ class InflationClampTest extends TestCase
     public function testClaimMarkerMeansConfiguredButClamped(): void
     {
         // Awarded: nothing to mark.
-        $this->assertFalse(InflationClamp::shouldMarkClaimed(true, true, true));
-        // Configured and eligible but nothing credited: mark the day.
-        $this->assertTrue(InflationClamp::shouldMarkClaimed(false, true, true));
+        $this->assertFalse(InflationClamp::shouldMarkClaimed(true, true));
+        $this->assertFalse(InflationClamp::shouldMarkClaimed(true, false));
+        // Configured but nothing credited: mark the day.
+        $this->assertTrue(InflationClamp::shouldMarkClaimed(false, true));
         // Nothing configured: no marker, so enabling an event later the
         // same day finds no stale block.
-        $this->assertFalse(InflationClamp::shouldMarkClaimed(false, false, true));
-        // Ineligible: no marker, so unbanning later the same day finds no
-        // stale block on the award.
-        $this->assertFalse(InflationClamp::shouldMarkClaimed(false, true, false));
-        $this->assertFalse(InflationClamp::shouldMarkClaimed(false, false, false));
+        $this->assertFalse(InflationClamp::shouldMarkClaimed(false, false));
     }
 
     public function testOnlyFaucetBoundClampsMarkTheDay(): void

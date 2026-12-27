@@ -13,34 +13,33 @@ use PHPUnit\Framework\TestCase;
  */
 class AwardScopeTest extends TestCase
 {
-    public function testUnscopedEventAdmitsParticipatingMember(): void
+    public function testUnscopedEventIsEligible(): void
     {
-        $this->assertTrue(AwardScope::eligible([], 0, [], true, false, true));
+        $this->assertTrue(AwardScope::eligible([], 0, [], true, false));
     }
 
     public function testForumScope(): void
     {
         $row = ['forum_ids' => '1,2', 'usergroup_ids' => null];
-        $this->assertTrue(AwardScope::eligible($row, 2, [], true, false, true));
-        $this->assertFalse(AwardScope::eligible($row, 9, [], true, false, true));
-        $this->assertFalse(AwardScope::eligible($row, 0, [], true, false, true));
+        $this->assertTrue(AwardScope::eligible($row, 2, [], true, false));
+        $this->assertFalse(AwardScope::eligible($row, 9, [], true, false));
+        $this->assertFalse(AwardScope::eligible($row, 0, [], true, false));
     }
 
     public function testGroupScope(): void
     {
         $row = ['forum_ids' => null, 'usergroup_ids' => '[3]'];
-        $this->assertTrue(AwardScope::eligible($row, 0, [3, 7], true, false, true));
-        $this->assertTrue(AwardScope::eligible($row, 0, ['3'], true, false, true));
-        $this->assertFalse(AwardScope::eligible($row, 0, [7], true, false, true));
-        $this->assertFalse(AwardScope::eligible($row, 0, [], true, false, true));
+        $this->assertTrue(AwardScope::eligible($row, 0, [3, 7], true, false));
+        $this->assertTrue(AwardScope::eligible($row, 0, ['3'], true, false));
+        $this->assertFalse(AwardScope::eligible($row, 0, [7], true, false));
+        $this->assertFalse(AwardScope::eligible($row, 0, [], true, false));
     }
 
-    public function testContentAndParticipationFacts(): void
+    public function testContentFacts(): void
     {
         $row = [];
-        $this->assertFalse(AwardScope::eligible($row, 0, [], true, false, false));
-        $this->assertFalse(AwardScope::eligible($row, 0, [], false, false, true));
-        $this->assertFalse(AwardScope::eligible($row, 0, [], true, true, true));
+        $this->assertFalse(AwardScope::eligible($row, 0, [], false, false));
+        $this->assertFalse(AwardScope::eligible($row, 0, [], true, true));
     }
 
     public function testScopeForDecodesBothSets(): void
@@ -77,6 +76,49 @@ class AwardScopeTest extends TestCase
         ]));
     }
 
+    public function testNeedsGroupContextEmptyScope(): void
+    {
+        $this->assertFalse(AwardScope::needsGroupContext([]));
+        $this->assertFalse(AwardScope::needsGroupContext([
+            ['usergroup_ids' => null],
+            ['usergroup_ids' => ''],
+            ['usergroup_ids' => '[]'],
+            ['usergroup_ids' => []],
+            [],
+        ]));
+    }
+
+    public function testNeedsGroupContextReadsPopulatedScope(): void
+    {
+        $this->assertTrue(AwardScope::needsGroupContext([['usergroup_ids' => '[3,4]']]));
+        $this->assertTrue(AwardScope::needsGroupContext([['usergroup_ids' => '3,4']]));
+        $this->assertTrue(AwardScope::needsGroupContext([
+            ['usergroup_ids' => null],
+            ['usergroup_ids' => '[5]'],
+        ]));
+    }
+
+    public function testNeedsGroupContextAgreesWithEligibilityOnMalformedJson(): void
+    {
+        foreach (['garbage', '"3"', '0', '-3', 'null'] as $malformed) {
+            $row = ['usergroup_ids' => $malformed];
+            $this->assertFalse(
+                AwardScope::needsGroupContext([$row]),
+                'usergroup_ids=' . var_export($malformed, true) . ' must read as unscoped'
+            );
+            $this->assertTrue(
+                AwardScope::eligible($row, 0, [], true, false),
+                'usergroup_ids=' . var_export($malformed, true) . ' must admit any member'
+            );
+        }
+        foreach (['[3,4' => 4, '{"a":3}' => 3] as $malformed => $groupId) {
+            $row = ['usergroup_ids' => $malformed];
+            $this->assertTrue(AwardScope::needsGroupContext([$row]), $malformed);
+            $this->assertTrue(AwardScope::eligible($row, 0, [$groupId], true, false), $malformed);
+            $this->assertFalse(AwardScope::eligible($row, 0, [7], true, false), $malformed);
+        }
+    }
+
     public function testNeedsNodeContextTreatsUnparseableScopeAsUnscoped(): void
     {
         // Values the lenient decoder cannot turn into positive ids read as
@@ -88,7 +130,7 @@ class AwardScopeTest extends TestCase
                 'forum_ids=' . var_export($malformed, true) . ' must read as unscoped'
             );
             $this->assertTrue(
-                AwardScope::eligible($row, 0, [], true, false, true),
+                AwardScope::eligible($row, 0, [], true, false),
                 'forum_ids=' . var_export($malformed, true) . ' must admit any node'
             );
         }
@@ -102,8 +144,8 @@ class AwardScopeTest extends TestCase
         foreach (['[1,2' => 2, '{"a":1}' => 1] as $malformed => $nodeId) {
             $row = ['forum_ids' => $malformed];
             $this->assertTrue(AwardScope::needsNodeContext([$row]), $malformed);
-            $this->assertTrue(AwardScope::eligible($row, $nodeId, [], true, false, true), $malformed);
-            $this->assertFalse(AwardScope::eligible($row, 0, [], true, false, true), $malformed);
+            $this->assertTrue(AwardScope::eligible($row, $nodeId, [], true, false), $malformed);
+            $this->assertFalse(AwardScope::eligible($row, 0, [], true, false), $malformed);
         }
     }
 
