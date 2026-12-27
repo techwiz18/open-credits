@@ -345,7 +345,7 @@ class InflationControlTest extends IntegrationTestCase
         $inactive = $this->seedRedeemCode(5.0, 0);
         $this->assertSame('inactive', $this->transact->redeem($this->memberId, $inactive));
 
-        $expired = $this->seedRedeemCode(5.0, 0, \XF::$time - 1);
+        $expired = $this->seedRedeemCode(5.0, 1, \XF::$time - 1);
         $this->assertSame('expired', $this->transact->redeem($this->memberId, $expired));
 
         $exhausted = $this->seedRedeemCode(5.0, 1, 0, 1);
