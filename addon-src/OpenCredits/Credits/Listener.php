@@ -2,7 +2,6 @@
 
 namespace OpenCredits\Credits;
 
-use OpenCredits\Credits\Service\AccountStanding;
 use OpenCredits\Credits\Service\AwardScope;
 use OpenCredits\Credits\Service\EarningContext;
 use OpenCredits\Credits\Service\Ledger;
@@ -150,13 +149,7 @@ class Listener
         // Request boundary: visitor_setup runs once per request before any
         // controller or credit read, so nothing leaks between requests.
         RequestCache::reset();
-        if (!$user || $user->user_id <= 0
-            || !AccountStanding::canEarn((string)$user->get('user_state'), !empty($user->is_banned))
-        ) {
-            return;
-        }
-        // Registration day is covered by the register bonus, not the daily one.
-        if ((int)$user->get('register_date') >= Transact::dayStart()) {
+        if (!$user || $user->user_id <= 0) {
             return;
         }
         try {

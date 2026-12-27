@@ -11,9 +11,9 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 |---|---|
 | `addon.json` | Add-on meta. Current: 1.0.0 / 1000070. Requires XF 2.3.0+, PHP 8.2+ |
 | `Setup.php` | Install/upgrade/uninstall steps. Owns schema + seed data |
-| `Listener.php` | All code-event listener callbacks (no business logic); maps entity events into `EarningContext` raw facts and never decides award eligibility |
+| `Listener.php` | All code-event listener callbacks (no business logic); maps entity events into `EarningContext` raw facts and delegates daily login, never deciding award eligibility |
 | `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `Earning`, `LedgerWrite`, `InflationMint`, `DemurrageRunner`, `BackfillRunner` and `HistoryPrune` modules and keeps the public API integrators call |
-| `Service/Earning.php` | **The one award decision chain**: takes an `EarningContext` with raw event facts (visibility, first-post, insert/update transition, counted/self reaction) and owns event eligibility, forum/group scope, daily caps, dedupe keys, inflation/faucet clamp requests and award alert dispatch. Account standing is enforced by the shared award write on the same locked user row as the ledger movement. `Transact::awardByTrigger()` and `Transact::award()` delegate here |
+| `Service/Earning.php` | **The one award decision chain**: takes an `EarningContext` with raw event facts (visibility, first-post, insert/update transition, counted/self reaction) and owns event eligibility, forum/group scope, daily caps, dedupe keys, inflation/faucet clamp requests and award alert dispatch. Account standing is enforced by the shared award write on the same locked user row as the ledger movement. Also owns daily-login eligibility (standing and registration-day suppression from the locked user row), the lock/recheck, the award, and the faucet-bound claim marker. `Transact::awardByTrigger()`, `Transact::award()` and `Transact::awardDailyLoginIfNeeded()` delegate here |
 | `Service/EarningContext.php` | Immutable award context: trigger, member, content, node, group ids, dedupe key, and raw event facts (`isVisible`, `isFirstPost`, `isInsert`, `wasVisible`, `isCounted`, `isSelfReaction`) defaulting to a visible, counted, non-self insert that is not a first post |
 | `Service/LedgerWrite.php` | **The one runtime author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; `rebuildBalances()` recomputes cached balances and the mirror for rebuilds, and `purgeBalance()` drops a deleted member's row. Callers own the transaction and the post-commit event, and every write drops the request cache. Only one-time `Setup` migrations write balances outside it |
 | `Service/InflationMint.php` | **The shared member-mint seam in front of `LedgerWrite`**: owns inflation settings and applicability, the locked balance and daily-faucet allowance reads, the clamp verdict, the `LedgerWrite::commit()` call, and the faucet row recorded inside the caller's transaction only after a successful commit. Redeem uses its all-or-nothing mode; member-facing adjustments use its partial-credit mode and track the faucet ledger whenever inflation is enabled (trusted adjustments bypass inflation). Callers own the transaction, user/code locks and post-commit event |
@@ -83,10 +83,10 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
   as the award, so duplicating/disabling/deleting an event mid-day cannot move
   the allowance and custom integrator triggers count the same as built-in ones.
 * `xf_oc_daily_claim(user_id, day_start)` — daily-visit claim markers written
-  when the faucet clamps the daily award to zero, so the per-request
-  visitor path short-circuits instead of retrying a write transaction.
-  Cap-bound clamps leave no marker: freed cap headroom retries later the
-  same day.
+  by `Service/Earning` when the faucet clamps the daily award to zero, so the
+  per-request visitor path short-circuits instead of retrying a write
+  transaction. Cap-bound clamps leave no marker: freed cap headroom retries
+  later the same day.
 
 ## Trigger matrix (listener → service call)
 
@@ -96,7 +96,7 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `entity_post_save` (`XF\Entity\Post`) | `postEntityPostSave` | maps state/insert/transition/position/node facts; `Earning` awards visible inserts and transitions, skips position 0 |
 | `entity_post_save` (`XF\Entity\ReactionContent`) | `reactionContentEntityPostSave` | maps insert/counted/self/reactor/node facts; `Earning` awards counted non-self inserts once per reactor |
 | `entity_post_save` (`XF\Entity\User`) | `userEntityPostSave` | maps the insert fact; `Earning` awards new users and enforces standing on the locked row |
-| `visitor_setup` (no hint) | `visitorSetup` | logged-in valid user, via `awardDailyLoginIfNeeded` (once/day) |
+| `visitor_setup` (no hint) | `visitorSetup` | logged-in member only; delegates to `Earning` via `awardDailyLoginIfNeeded` (standing/register-day decided under the user lock, once/day) |
 | `entity_structure` (`XF\Entity\User`) | `userEntityStructure` | exposes `oc_credits` on the User entity |
 | `criteria_user` (no hint) | `userCriteria` | rules `oc_credits_more` (>=) / `oc_credits_fewer` (<) |
 | `entity_post_delete` (`XF\Entity\Post`) | `postEntityPostDelete` | removes unlock rows for the deleted post |
@@ -121,8 +121,13 @@ created under moderation award on the visible transition. Events may carry
 forum/usergroup restrictions (`xf_oc_event.forum_ids`, `usergroup_ids`);
 forum scoping applies to thread/post content, group scoping to all earn paths.
 Transfers floor at zero and never overdraw; `adjust()` obeys the currency's
-`allow_negative` policy (below). Registration day skips the daily bonus
-(`register_date` check).
+`allow_negative` policy (below). Daily login follows the same module:
+`Earning::awardDailyLoginIfNeeded()` checks standing and registration day
+from the locked `xf_user` row (registration day skips the daily bonus), fast-
+paths today's ledger/claim marker, rechecks inside the lock, awards, and
+writes the faucet-bound claim marker. The visitor listener only verifies a
+logged-in member exists, resets the request cache, and delegates.
+
 Rebuilds use `Transact::rebuildAllBalances()` (ledger → `xf_oc_balance` rows +
 primary mirror in `xf_user.oc_credits`).
 `Transact::getBalance()` reads the cached row (missing = 0). Every committed
@@ -137,11 +142,12 @@ change fires the `oc_credits_adjust` code event with
   banned, rejected and disabled accounts earn nothing; unconfirmed and
   awaiting-approval accounts earn and receive but cannot send or unlock;
   `email_bounce` counts as an active account, so it may do all four. The
-  services (`Service/Earning`'s award write, `Transact::transfer()`,
-  `Transact::redeem()`, `ContentCharge::purchase()`) enforce the verdict on the
-  row they lock, and the controllers refuse early for the message. The public
-  privileged `Transact::adjust()` remains ungated by standing. The top-holders
-  widget keeps its strict `valid` filter as a display choice, not standing.
+  services (`Service/Earning`'s award write and daily-login path,
+  `Transact::transfer()`, `Transact::redeem()`, `ContentCharge::purchase()`)
+  enforce the verdict on the row they lock, and the controllers refuse early
+  for the message. The public privileged `Transact::adjust()` remains ungated
+  by standing. The top-holders widget keeps its strict `valid` filter as a
+  display choice, not standing.
 * Transfers always floor at zero; `adjust()` enforces each currency's
   `allow_negative` and refuses unknown users/currencies and inactive
   currencies. Positive deltas are always allowed so a legacy negative balance
@@ -185,7 +191,8 @@ change fires the `oc_credits_adjust` code event with
   privileged and bypasses inflation by default. A daily award clamped to zero
   by an exhausted faucet writes a marker in `xf_oc_daily_claim`, so the
   per-request visitor path short-circuits; cap-bound clamps leave no marker
-  since headroom can free later the same day.
+  since headroom can free later the same day. The daily-login eligibility,
+  lock/recheck, award and claim-marker decision all live in `Service/Earning`.
   Demurrage burns `rate%` of positive primary balances once per `days`,
   rounds to the currency, floors at zero, skips (and purges the cached rows
   of) deleted members, and runs from a resumable pass owned by
@@ -310,7 +317,11 @@ change fires the `oc_credits_adjust` code event with
 * Award decisions go through `Service/Earning` via `EarningContext` with raw
   event facts (visibility, first-post, insert/transition, counted/self
   reaction); `Listener` maps events into facts only and never branches on
-  eligibility or calls `AccountStanding` for awards. No caller passes
+  eligibility or calls `AccountStanding` for awards. Daily-login eligibility
+  (standing and registration-day suppression from the locked row), the
+  lock/recheck, the award and the faucet-bound claim marker also live in
+  `Earning`; `Listener::visitorSetup()` only checks a logged-in member and
+  delegates through `Transact::awardDailyLoginIfNeeded()`. No caller passes
   hardcoded scope booleans. `AwardScope` and `InflationClamp` stay internal
   seams shared with backfill and redemption. Award standing is enforced on the
   locked user row by the shared award write; privileged `Transact::adjust()`

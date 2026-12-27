@@ -191,6 +191,245 @@ class EarningModuleTest extends TestCase
         $this->assertSame(0, $reads);
     }
 
+    public function testDailyLoginNonPositiveUserDoesNothing(): void
+    {
+        $db = new DailyLoginTestDb();
+        $recorder = new EarningTestRecorder();
+        $earning = $this->makeEarning($db, $recorder, static function (): array {
+            return [];
+        });
+
+        $this->assertFalse($earning->awardDailyLoginIfNeeded(0));
+        $this->assertSame(0, $db->begins);
+        $this->assertSame([], $db->claimInserts);
+    }
+
+    public function testDailyLoginFastPathSkipsAwardAndClaim(): void
+    {
+        $db = new DailyLoginTestDb();
+        $db->transactionCounts = [1];
+        $recorder = new EarningTestRecorder();
+        $earning = $this->makeEarning($db, $recorder, function (): array {
+            return [$this->row()];
+        });
+
+        $this->assertFalse($earning->awardDailyLoginIfNeeded(7), 'A ledger row today skips the fast path.');
+        $this->assertSame(0, $db->begins);
+        $this->assertSame([], $recorder->applied);
+
+        $claimedDb = new DailyLoginTestDb();
+        $claimedDb->claimCount = 1;
+        $claimed = $this->makeEarning($claimedDb, $recorder, function (): array {
+            return [$this->row()];
+        });
+        $this->assertFalse($claimed->awardDailyLoginIfNeeded(7), 'A claim marker today skips the fast path.');
+        $this->assertSame(0, $claimedDb->begins);
+        $this->assertSame([], $recorder->applied);
+    }
+
+    public function testDailyLoginStandingAndRegistrationDayComeFromTheLockedRow(): void
+    {
+        $cases = [
+            'banned' => ['valid', true, 1],
+            'rejected' => ['rejected', false, 1],
+            'disabled' => ['disabled', false, 1],
+            'registration day' => ['valid', false, 86400],
+        ];
+        foreach ($cases as $label => [$state, $banned, $registerDate]) {
+            $db = new DailyLoginTestDb();
+            $db->lockedUser = [
+                'user_id' => 7,
+                'user_state' => $state,
+                'is_banned' => $banned ? 1 : 0,
+                'register_date' => $registerDate,
+            ];
+            $recorder = new EarningTestRecorder();
+            $earning = $this->makeEarning($db, $recorder, function (): array {
+                return [$this->row()];
+            });
+
+            $this->assertFalse($earning->awardDailyLoginIfNeeded(7), $label);
+            $this->assertSame([], $recorder->applied, $label . ' must not attempt the award');
+            $this->assertSame([], $db->claimInserts, $label . ' leaves no claim marker');
+            $this->assertSame(1, $db->commits, $label . ' commits the read-only transaction');
+        }
+    }
+
+    public function testDailyLoginEligibleAwardsOnceWithTheLoginContentId(): void
+    {
+        $db = new DailyLoginTestDb();
+        $db->lockedUser = [
+            'user_id' => 7,
+            'user_state' => 'valid',
+            'is_banned' => 0,
+            'register_date' => 1,
+        ];
+        $recorder = new EarningTestRecorder();
+        $earning = $this->makeEarning($db, $recorder, function (): array {
+            return [$this->row()];
+        });
+
+        $this->assertTrue($earning->awardDailyLoginIfNeeded(7));
+        $this->assertCount(1, $recorder->applied);
+        $this->assertSame(7, $recorder->applied[0]['args'][0]);
+        $this->assertSame(1, $recorder->applied[0]['args'][1]);
+        $this->assertSame(10.0, $recorder->applied[0]['args'][2]);
+        $this->assertSame(Ledger::TRIGGER_DAILY_LOGIN, $recorder->applied[0]['args'][3]);
+        $this->assertSame(7, $recorder->applied[0]['args'][4]);
+        $this->assertSame([], $db->claimInserts);
+        $this->assertSame(1, $db->commits);
+    }
+
+    public function testDailyLoginRecheckInsideLockSkipsAward(): void
+    {
+        $db = new DailyLoginTestDb();
+        $db->transactionCounts = [0, 1];
+        $db->lockedUser = [
+            'user_id' => 7,
+            'user_state' => 'valid',
+            'is_banned' => 0,
+            'register_date' => 1,
+        ];
+        $recorder = new EarningTestRecorder();
+        $earning = $this->makeEarning($db, $recorder, function (): array {
+            return [$this->row()];
+        });
+
+        $this->assertFalse($earning->awardDailyLoginIfNeeded(7));
+        $this->assertSame([], $recorder->applied);
+        $this->assertSame([], $db->claimInserts);
+        $this->assertSame(1, $db->begins);
+        $this->assertSame(1, $db->commits);
+    }
+
+    public function testDailyLoginFaucetBoundMarksClaim(): void
+    {
+        $db = new DailyLoginTestDb();
+        $db->lockedUser = [
+            'user_id' => 7,
+            'user_state' => 'valid',
+            'is_banned' => 0,
+            'register_date' => 1,
+        ];
+        $db->balance = 8.0;
+        $db->earnedToday = 8.0;
+        $recorder = new EarningTestRecorder();
+        $earning = $this->makeEarning(
+            $db,
+            $recorder,
+            function (): array {
+                return [$this->row()];
+            },
+            null,
+            static function (): ?float {
+                return null;
+            },
+            static function (): int {
+                return 1;
+            },
+            static function (): array {
+                return ['faucet' => 8.0];
+            }
+        );
+
+        $this->assertFalse($earning->awardDailyLoginIfNeeded(7));
+        $this->assertSame([[7, 86400]], $db->claimInserts);
+        $this->assertSame(1, $db->commits);
+    }
+
+    public function testDailyLoginCapBoundLeavesNoMarker(): void
+    {
+        $db = new DailyLoginTestDb();
+        $db->lockedUser = [
+            'user_id' => 7,
+            'user_state' => 'valid',
+            'is_banned' => 0,
+            'register_date' => 1,
+        ];
+        $db->balance = 5.0;
+        $recorder = new EarningTestRecorder();
+        $earning = $this->makeEarning(
+            $db,
+            $recorder,
+            function (): array {
+                return [$this->row()];
+            },
+            null,
+            static function (): ?float {
+                return null;
+            }
+        );
+
+        $this->assertFalse($earning->awardDailyLoginIfNeeded(7));
+        $this->assertSame([], $db->claimInserts);
+        $this->assertSame(1, $db->commits);
+    }
+
+    public function testDailyLoginNoPrimaryEventKeepsFaucetBoundClaimVerdict(): void
+    {
+        $db = new DailyLoginTestDb();
+        $db->lockedUser = [
+            'user_id' => 7,
+            'user_state' => 'valid',
+            'is_banned' => 0,
+            'register_date' => 1,
+        ];
+        $recorder = new EarningTestRecorder();
+        $earning = $this->makeEarning(
+            $db,
+            $recorder,
+            function (): array {
+                return [$this->row(['currency_id' => 2])];
+            },
+            null,
+            static function (): ?float {
+                return null;
+            },
+            static function (): int {
+                return 1;
+            },
+            static function (): array {
+                return ['faucet' => 8.0];
+            }
+        );
+
+        $this->assertFalse($earning->awardDailyLoginIfNeeded(7));
+        $this->assertSame([[7, 86400]], $db->claimInserts);
+    }
+
+    public function testDailyLoginRollsBackWhenTheAwardThrows(): void
+    {
+        $db = new DailyLoginTestDb();
+        $db->lockedUser = [
+            'user_id' => 7,
+            'user_state' => 'valid',
+            'is_banned' => 0,
+            'register_date' => 1,
+        ];
+        $recorder = new EarningTestRecorder();
+        $earning = $this->makeEarning(
+            $db,
+            $recorder,
+            function (): array {
+                return [$this->row()];
+            },
+            null,
+            static function (): ?float {
+                throw new \RuntimeException('boom');
+            }
+        );
+
+        try {
+            $earning->awardDailyLoginIfNeeded(7);
+            $this->fail('The award exception should propagate.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('boom', $e->getMessage());
+        }
+        $this->assertSame(0, $db->commits);
+        $this->assertSame(1, $db->rollbacks);
+        $this->assertSame([], $db->claimInserts);
+    }
+
     /**
      * @param array<string, mixed> $overrides
      * @return array<string, mixed>
@@ -212,7 +451,9 @@ class EarningModuleTest extends TestCase
         EarningTestRecorder $recorder,
         callable $eventRows,
         ?EarningTestApp $app = null,
-        ?callable $applyAward = null
+        ?callable $applyAward = null,
+        ?callable $primaryCurrencyId = null,
+        ?callable $inflationSettings = null
     ): Earning {
         $app = $app ?? new EarningTestApp();
         $applyAward = $applyAward ?? static function (
@@ -241,6 +482,12 @@ class EarningModuleTest extends TestCase
             },
             static function (): int {
                 return 86400;
+            },
+            $primaryCurrencyId ?? static function (): int {
+                return 1;
+            },
+            $inflationSettings ?? static function (): array {
+                return ['faucet' => 0.0];
             }
         );
     }
@@ -274,6 +521,84 @@ class EarningTestDb
             if (strpos((string)$sql, (string)$needle) !== false) {
                 return $value;
             }
+        }
+        return 0;
+    }
+}
+
+class DailyLoginTestDb extends EarningTestDb
+{
+    /** @var array<string, mixed>|null */
+    public ?array $lockedUser = null;
+
+    /** @var int[] Ledger row counts returned for today's daily_login queries. */
+    public array $transactionCounts = [];
+
+    public int $claimCount = 0;
+    public float $balance = 0.0;
+    public float $earnedToday = 0.0;
+
+    /** @var array<int, array<int, mixed>> */
+    public array $claimInserts = [];
+
+    public int $begins = 0;
+    public int $commits = 0;
+    public int $rollbacks = 0;
+
+    public function beginTransaction(): void
+    {
+        $this->begins++;
+    }
+
+    public function commit(): void
+    {
+        $this->commits++;
+    }
+
+    public function rollBack(): void
+    {
+        $this->rollbacks++;
+    }
+
+    /**
+     * @param mixed $params
+     * @return array<string, mixed>|null
+     */
+    public function fetchRow($sql, $params = [])
+    {
+        return $this->lockedUser;
+    }
+
+    /**
+     * @param array<int, mixed> $params
+     * @return mixed
+     */
+    public function query($sql, array $params = [])
+    {
+        if (strpos((string)$sql, 'INSERT') !== false) {
+            $this->claimInserts[] = $params;
+        }
+        return 0;
+    }
+
+    /**
+     * @param array<int, mixed> $params
+     * @return mixed
+     */
+    public function fetchOne($sql, array $params = [])
+    {
+        $sql = (string)$sql;
+        if (strpos($sql, 'COUNT(*) FROM xf_oc_transaction') !== false) {
+            return $this->transactionCounts ? array_shift($this->transactionCounts) : 0;
+        }
+        if (strpos($sql, 'COUNT(*) FROM xf_oc_daily_claim') !== false) {
+            return $this->claimCount;
+        }
+        if (strpos($sql, 'FROM xf_oc_balance') !== false) {
+            return $this->balance;
+        }
+        if (strpos($sql, 'FROM xf_oc_faucet') !== false) {
+            return $this->earnedToday;
         }
         return 0;
     }

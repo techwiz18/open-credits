@@ -219,6 +219,12 @@ class Transact extends AbstractService
             },
             function (): int {
                 return self::dayStart();
+            },
+            function (): int {
+                return $this->primaryCurrencyId();
+            },
+            function (): array {
+                return $this->inflationMint()->settings();
             }
         );
     }
@@ -866,140 +872,13 @@ class Transact extends AbstractService
     }
 
     /**
-     * Daily login: exactly once per calendar day, regardless of event config.
-     * Called from the visitor_setup listener (every request for logged-in users).
-     * Fast path avoids the transaction when already awarded; the user-row lock
-     * serializes concurrent first-requests of the day.
-     *
-     * When the faucet clamps the award to zero, a claim marker is recorded
-     * so later requests today short-circuit on the fast path instead of
-     * retrying a write transaction on every page view. Cap-bound clamps
-     * leave no marker: cap headroom can free later the same day.
+     * Daily login delegate: the Earning module owns standing/registration-day
+     * eligibility from the locked row, the recheck, the award, and the
+     * faucet-bound claim marker. Kept as the public integrator entry point.
      */
     public function awardDailyLoginIfNeeded(int $userId): bool
     {
-        if ($userId <= 0) {
-            return false;
-        }
-        $db = $this->db();
-        $start = self::dayStart();
-        $already = (int)$db->fetchOne(
-            'SELECT COUNT(*) FROM xf_oc_transaction WHERE user_id = ? AND `trigger` = ? AND log_date >= ?',
-            [$userId, Ledger::TRIGGER_DAILY_LOGIN, $start]
-        );
-        if ($already > 0) {
-            return false;
-        }
-        $claimed = (int)$db->fetchOne(
-            'SELECT COUNT(*) FROM xf_oc_daily_claim WHERE user_id = ? AND day_start = ?',
-            [$userId, $start]
-        );
-        if ($claimed > 0) {
-            return false;
-        }
-        $db->beginTransaction();
-        try {
-            $lockedUser = $db->fetchRow(
-                'SELECT user_id, user_state, is_banned FROM xf_user WHERE user_id = ? FOR UPDATE',
-                $userId
-            );
-            $recheck = (int)$db->fetchOne(
-                'SELECT COUNT(*) FROM xf_oc_transaction WHERE user_id = ? AND `trigger` = ? AND log_date >= ?',
-                [$userId, Ledger::TRIGGER_DAILY_LOGIN, $start]
-            );
-            if ($recheck > 0) {
-                $db->commit();
-                return false;
-            }
-            $recheckClaim = (int)$db->fetchOne(
-                'SELECT COUNT(*) FROM xf_oc_daily_claim WHERE user_id = ? AND day_start = ?',
-                [$userId, $start]
-            );
-            if ($recheckClaim > 0) {
-                $db->commit();
-                return false;
-            }
-            $awarded = $this->awardByTrigger(Ledger::TRIGGER_DAILY_LOGIN, $userId, $userId);
-            $eligible = $lockedUser && AccountStanding::canEarn(
-                (string)$lockedUser['user_state'],
-                !empty($lockedUser['is_banned'])
-            );
-            $mark = InflationClamp::shouldMarkClaimed(
-                $awarded,
-                $this->hasActiveEvents(Ledger::TRIGGER_DAILY_LOGIN),
-                $eligible
-            );
-            if ($mark) {
-                // Only faucet-bound clamps mark the day: faucet exhaustion
-                // never frees the same day, but cap headroom can (a later
-                // transfer, charge, or demurrage burn frees it), so a
-                // cap-bound member retries instead of finding a stale
-                // marker. Every amount must clamp on the faucet alone.
-                $mark = $this->dailyAwardsFaucetBound($userId, $start);
-            }
-            if ($mark) {
-                // Faucet-bound: the day is claimed so later requests skip the
-                // write transaction. The write itself stays here (needs $db);
-                // only the verdict lives in the clamp module. Ineligible
-                // members get no marker — unbanning later the same day must
-                // not find a stale claim blocking their award.
-                $db->query(
-                    'INSERT IGNORE INTO xf_oc_daily_claim (user_id, day_start) VALUES (?, ?)',
-                    [$userId, $start]
-                );
-            }
-            $db->commit();
-            return $awarded;
-        } catch (\Throwable $e) {
-            $db->rollBack();
-            throw $e;
-        }
-    }
-
-    /**
-     * Whether every active primary-currency daily_login event clamps to zero
-     * on the faucet alone (cap ignored). Reads under the caller's locks.
-     * Secondary-currency events need no check: with no clamp they either
-     * awarded (contradicting the marker path) or are dust that never credits.
-     */
-    protected function dailyAwardsFaucetBound(int $userId, int $dayStart): bool
-    {
-        $primaryId = $this->primaryCurrencyId();
-        $amounts = [];
-        $decimals = 2;
-        foreach ($this->eventRowsForTrigger(Ledger::TRIGGER_DAILY_LOGIN) as $row) {
-            if ((int)($row['currency_id'] ?? 0) === $primaryId) {
-                $amounts[] = (float)($row['amount'] ?? 0);
-                $decimals = (int)($row['decimals'] ?? $decimals);
-            }
-        }
-        if ($amounts === []) {
-            return true;
-        }
-        $settings = $this->inflationMint()->settings();
-        $db = $this->db();
-        $balance = (float)$db->fetchOne(
-            'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
-            [$userId, $primaryId]
-        );
-        $earnedToday = 0.0;
-        if ($settings['faucet'] > 0) {
-            $earnedToday = (float)$db->fetchOne(
-                'SELECT COALESCE(amount, 0) FROM xf_oc_faucet'
-                . ' WHERE user_id = ? AND currency_id = ? AND day_start = ? FOR UPDATE',
-                [$userId, $primaryId, $dayStart]
-            );
-        }
-        return InflationClamp::allFaucetBound($amounts, $balance, $earnedToday, $settings['faucet'], $decimals);
-    }
-
-    /**
-     * Whether any active event exists for a trigger (used to tell "nothing
-     * configured" apart from "configured but clamped to zero").
-     */
-    protected function hasActiveEvents(string $trigger): bool
-    {
-        return (bool)$this->eventRowsForTrigger($trigger);
+        return $this->earning()->awardDailyLoginIfNeeded($userId);
     }
 
     /**
