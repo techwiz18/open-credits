@@ -30,6 +30,9 @@ class TransferLedgerTest extends IntegrationTestCase
     /** @var int[] Throwaway currencies created by a test. */
     protected array $currencies = [];
 
+    /** @var mixed */
+    protected $originalAlertOption;
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -43,6 +46,10 @@ class TransferLedgerTest extends IntegrationTestCase
         $this->transact = \XF::app()->service('OpenCredits\Credits:Transact');
         $this->currencyId = $this->transact->primaryCurrencyId();
 
+        $options = \XF::app()->options();
+        $this->originalAlertOption = $options->ocSendEarnAlerts ?? null;
+        $options->ocSendEarnAlerts = 0;
+
         $this->removeThrowawayUsers();
         $this->senderId = $this->createUser('octest_transfer_sender');
         $this->receiverId = $this->createUser('octest_transfer_receiver');
@@ -54,6 +61,11 @@ class TransferLedgerTest extends IntegrationTestCase
         foreach ([$this->senderId, $this->receiverId] as $userId) {
             if ($userId > 0) {
                 $this->db->delete('xf_oc_transaction', 'user_id = ?', [$userId]);
+                $this->db->delete('xf_user_alert', 'alerted_user_id = ?', [$userId]);
+                $this->db->query(
+                    "DELETE FROM xf_user_alert WHERE content_type = 'user' AND content_id = ?",
+                    [$userId]
+                );
             }
         }
         if ($this->currencies) {
@@ -64,6 +76,7 @@ class TransferLedgerTest extends IntegrationTestCase
             $this->db->query("DELETE FROM xf_oc_currency WHERE currency_id IN ({$in})");
             $this->currencies = [];
         }
+        \XF::app()->options()->ocSendEarnAlerts = $this->originalAlertOption;
         $this->removeThrowawayUsers();
     }
 
@@ -133,6 +146,90 @@ class TransferLedgerTest extends IntegrationTestCase
         $this->assertSame(0, $this->transferRows());
     }
 
+    public function testTransferAlertCarriesAmountCurrencySenderAndReason(): void
+    {
+        \XF::app()->options()->ocSendEarnAlerts = 1;
+        $sender = \XF::em()->find('XF:User', $this->senderId);
+
+        $this->assertTrue(
+            $this->transact->transfer($this->senderId, $this->receiverId, 12.5, $this->currencyId)
+        );
+
+        $alerts = $this->alertRows($this->receiverId);
+        $this->assertCount(1, $alerts);
+        $alert = $alerts[0];
+        $this->assertSame('user', $alert['content_type']);
+        $this->assertSame($this->receiverId, (int)$alert['content_id']);
+        $this->assertSame($this->receiverId, (int)$alert['alerted_user_id']);
+        $this->assertSame($this->senderId, (int)$alert['user_id']);
+        $this->assertSame((string)$sender->username, $alert['username']);
+        $this->assertSame('oc_earn', $alert['action']);
+        $this->assertSame('OpenCredits/Credits', $alert['depends_on_addon_id']);
+
+        $currency = $this->db->fetchRow(
+            'SELECT title, prefix, suffix, decimals FROM xf_oc_currency WHERE currency_id = ?',
+            [$this->currencyId]
+        );
+        $extra = json_decode((string)$alert['extra_data'], true);
+        $this->assertSame(
+            ['amount', 'currency_id', 'currency_title', 'prefix', 'suffix', 'decimals', 'reason'],
+            array_keys($extra)
+        );
+        $this->assertEqualsWithDelta(12.5, (float)$extra['amount'], 0.0001);
+        $this->assertSame($this->currencyId, (int)$extra['currency_id']);
+        $this->assertSame((string)$currency['title'], $extra['currency_title']);
+        $this->assertSame((string)$currency['prefix'], $extra['prefix']);
+        $this->assertSame((string)$currency['suffix'], $extra['suffix']);
+        $this->assertSame((int)$currency['decimals'], (int)$extra['decimals']);
+        $this->assertSame('Transfer from ' . $sender->username, $extra['reason']);
+    }
+
+    public function testTransferAlertRoundsToCurrencyDecimalsAndKeepsMetadata(): void
+    {
+        $currency = $this->createCurrency('OC Transfer Alert', 0, true, 'T', 'c');
+        $this->seedBalance($this->senderId, $currency, 100.0);
+        \XF::app()->options()->ocSendEarnAlerts = 1;
+
+        $this->assertTrue(
+            $this->transact->transfer($this->senderId, $this->receiverId, 12.6, $currency)
+        );
+
+        $alerts = $this->alertRows($this->receiverId);
+        $this->assertCount(1, $alerts);
+        $extra = json_decode((string)$alerts[0]['extra_data'], true);
+        $this->assertEqualsWithDelta(13.0, (float)$extra['amount'], 0.0001);
+        $this->assertSame($currency, (int)$extra['currency_id']);
+        $this->assertSame('OC Transfer Alert', $extra['currency_title']);
+        $this->assertSame('T', $extra['prefix']);
+        $this->assertSame('c', $extra['suffix']);
+        $this->assertSame(0, (int)$extra['decimals']);
+        $this->assertSame('Transfer from octest_transfer_sender', $extra['reason']);
+    }
+
+    public function testTransferAlertRespectsGlobalOption(): void
+    {
+        \XF::app()->options()->ocSendEarnAlerts = 0;
+        $this->assertTrue(
+            $this->transact->transfer($this->senderId, $this->receiverId, 12.5, $this->currencyId)
+        );
+        $this->assertSame([], $this->alertRows($this->receiverId), 'The global option suppresses transfer alerts.');
+
+        \XF::app()->options()->ocSendEarnAlerts = 1;
+        $this->assertTrue(
+            $this->transact->transfer($this->senderId, $this->receiverId, 5.0, $this->currencyId)
+        );
+        $this->assertCount(1, $this->alertRows($this->receiverId));
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    protected function alertRows(int $userId): array
+    {
+        return $this->db->fetchAll(
+            "SELECT * FROM xf_user_alert WHERE alerted_user_id = ? AND action = 'oc_earn' ORDER BY alert_id",
+            [$userId]
+        );
+    }
+
     protected function transferRows(): int
     {
         return (int)$this->db->fetchOne(
@@ -166,12 +263,17 @@ class TransferLedgerTest extends IntegrationTestCase
         $this->assertTrue($this->transact->adjust($userId, $currencyId, $amount, 'octest_transfer_seed'));
     }
 
-    protected function createCurrency(string $title, int $decimals, bool $active): int
-    {
+    protected function createCurrency(
+        string $title,
+        int $decimals,
+        bool $active,
+        string $prefix = 'T',
+        string $suffix = ''
+    ): int {
         $this->db->insert('xf_oc_currency', [
             'title' => $title,
-            'prefix' => 'T',
-            'suffix' => '',
+            'prefix' => $prefix,
+            'suffix' => $suffix,
             'decimals' => $decimals,
             'allow_negative' => 0,
             'active' => $active ? 1 : 0,

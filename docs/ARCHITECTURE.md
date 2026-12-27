@@ -12,9 +12,10 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `addon.json` | Add-on meta. Current: 1.0.0 / 1000070. Requires XF 2.3.0+, PHP 8.2+ |
 | `Setup.php` | Install/upgrade/uninstall steps. Owns schema + seed data |
 | `Listener.php` | All code-event listener callbacks (no business logic); maps entity events into `EarningContext` raw facts and delegates daily login, never deciding award eligibility |
-| `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `Earning`, `LedgerWrite`, `InflationMint`, `DemurrageRunner`, `BackfillRunner` and `HistoryPrune` modules and keeps the public API integrators call |
-| `Service/Earning.php` | **The one award decision chain**: takes an `EarningContext` with raw event facts (visibility, first-post, insert/update transition, counted/self reaction) and owns event eligibility, forum/group scope, daily caps, dedupe keys, inflation/faucet clamp requests and award alert dispatch. Account standing is enforced by the shared award write on the same locked user row as the ledger movement. Also owns daily-login eligibility (standing and registration-day suppression from the locked user row), the lock/recheck, the award, and the faucet-bound claim marker. `Transact::awardByTrigger()`, `Transact::award()` and `Transact::awardDailyLoginIfNeeded()` delegate here |
+| `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `Earning`, `EarnAlert`, `LedgerWrite`, `InflationMint`, `DemurrageRunner`, `BackfillRunner` and `HistoryPrune` modules and keeps the public API integrators call |
+| `Service/Earning.php` | **The one award decision chain**: takes an `EarningContext` with raw event facts (visibility, first-post, insert/update transition, counted/self reaction) and owns event eligibility, forum/group scope, daily caps, dedupe keys, inflation/faucet clamp requests and deciding whether a flagged award alerts (delegating the payload and send to `EarnAlert`). Account standing is enforced by the shared award write on the same locked user row as the ledger movement. Also owns daily-login eligibility (standing and registration-day suppression from the locked user row), the lock/recheck, the award, and the faucet-bound claim marker. `Transact::awardByTrigger()`, `Transact::award()` and `Transact::awardDailyLoginIfNeeded()` delegate here |
 | `Service/EarningContext.php` | Immutable award context: trigger, member, content, node, group ids, dedupe key, and raw event facts (`isVisible`, `isFirstPost`, `isInsert`, `wasVisible`, `isCounted`, `isSelfReaction`) defaulting to a visible, counted, non-self insert that is not a first post |
+| `Service/EarnAlert.php` | **The one earn-alert owner**: builds the `oc_earn` `xf_user_alert` payload (`amount`, `currency_id`, `currency_title`, `prefix`, `suffix`, `decimals`, `reason`) from explicit amount and currency facts, rounds to the currency decimals, defaults the reason from the trigger label, applies the global `ocSendEarnAlerts` option, and sends via `XF:UserAlert::alertFromUser` without ever throwing. Award alerts (when the event's `send_alert` flag is set) and transfer alerts both go through it; transfers pass explicit facts instead of fabricating an event row |
 | `Service/LedgerWrite.php` | **The one runtime author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; `rebuildBalances()` recomputes cached balances and the mirror for rebuilds, and `purgeBalance()` drops a deleted member's row. Callers own the transaction and the post-commit event, and every write drops the request cache. Only one-time `Setup` migrations write balances outside it |
 | `Service/InflationMint.php` | **The shared member-mint seam in front of `LedgerWrite`**: owns inflation settings and applicability, the locked balance and daily-faucet allowance reads, the clamp verdict, the `LedgerWrite::commit()` call, and the faucet row recorded inside the caller's transaction only after a successful commit. Redeem uses its all-or-nothing mode; member-facing adjustments use its partial-credit mode and track the faucet ledger whenever inflation is enabled (trusted adjustments bypass inflation). Callers own the transaction, user/code locks and post-commit event |
 | `Service/RequestCache.php` | **The one request-scoped memo**: balance rows, active event rows, the primary currency id, the charge price/unlock-count state and the per-request `ContentCharge` instance. Writes call `invalidate()`; tests call `reset()` |
@@ -110,10 +111,12 @@ listener maps each entity event into those raw facts only; `Earning` makes
 the eligibility call. `Earning` awards EVERY active event for the trigger (so
 overlapping per-currency events stack), owning insert/visibility-transition
 and reaction fact eligibility, first-post and forum/group scope, daily caps,
-dedupe keys, the inflation/faucet clamp request and award alert dispatch, then
-writes through the shared award transaction. Account standing is checked on
-the same locked `xf_user` row as that movement; privileged `adjust()` remains
-ungated.
+dedupe keys, the inflation/faucet clamp request and whether a flagged award
+alerts (through `Service/EarnAlert`, the one owner of alert payloads and
+delivery), then writes through the shared award transaction. Transfers send
+their alert through the same `EarnAlert` owner with explicit amount, currency,
+sender and reason facts. Account standing is checked on the same locked
+`xf_user` row as that movement; privileged `adjust()` remains ungated.
 Amounts are quantized to each currency's decimals before any check; dust that
 rounds to zero is refused. Reaction awards carry a per-reactor dedupe key, so
 un-react/re-react cycles pay once per reactor per content. Threads/replies
@@ -310,10 +313,11 @@ change fires the `oc_credits_adjust` code event with
   subclass may call the protected `result()`), never hand-copy the keys, so a
   new result field flows through one definition.
 * Domain logic that is not an XF service is a plain class under `Service/`
-  (`Earning`, `EarningContext`, `AwardScope`, `AccountStanding`, `InflationClamp`,
-  `InflationMint`, `LedgerWrite`, `DemurrageRunner`, `BackfillRunner`, `HistoryPrune`,
-  `ContentCharge`, `ChargeAccess`, `WalletView`), constructed
-  directly or through a `Transact` factory. You do not need `\XF::app()->service()` for it.
+  (`Earning`, `EarningContext`, `EarnAlert`, `AwardScope`, `AccountStanding`,
+  `InflationClamp`, `InflationMint`, `LedgerWrite`, `DemurrageRunner`,
+  `BackfillRunner`, `HistoryPrune`, `ContentCharge`, `ChargeAccess`, `WalletView`),
+  constructed directly or through a `Transact` factory. You do not need
+  `\XF::app()->service()` for it.
 * Award decisions go through `Service/Earning` via `EarningContext` with raw
   event facts (visibility, first-post, insert/transition, counted/self
   reaction); `Listener` maps events into facts only and never branches on
@@ -326,6 +330,11 @@ change fires the `oc_credits_adjust` code event with
   seams shared with backfill and redemption. Award standing is enforced on the
   locked user row by the shared award write; privileged `Transact::adjust()`
   keeps its ungated default.
+* Earn-alert payload construction and sending live only in `Service/EarnAlert`;
+  both `Earning` (flagged awards) and `Transact::transfer()` pass explicit
+  amount, currency metadata, trigger/reason and sender facts. No caller builds
+  an event-row shape for alerts, and the global `ocSendEarnAlerts` gate plus
+  the never-throw boundary live there.
 * Presentation decisions for the wallet live in `Service/WalletView`, not in
   the controller, entity getters, widget or templates. Add a view rule there so
   the wallet, profile pane and leaderboard cannot drift.

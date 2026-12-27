@@ -214,9 +214,7 @@ class Transact extends AbstractService
                 }
                 return (float)$credited;
             },
-            function (int $userId, array $row, string $trigger, float $credited): void {
-                $this->sendEarnAlert($userId, $row, $trigger, null, null, $credited);
-            },
+            $this->earnAlert(),
             function (): int {
                 return self::dayStart();
             },
@@ -230,52 +228,12 @@ class Transact extends AbstractService
     }
 
     /**
-     * Sends a "you earned credits" alert (content_type user, action oc_earn).
-     * Never throws: earning must not break because alerting failed.
-     * $eventRow needs amount, currency_id, decimals, currency_title,
-     * currency_prefix, currency_suffix (awardByTrigger selects them all).
+     * The earn-alert module: the one owner of award and transfer alert
+     * payloads and delivery.
      */
-    protected function sendEarnAlert(
-        int $userId,
-        array $eventRow,
-        string $trigger,
-        ?\XF\Entity\User $sender = null,
-        ?string $reason = null,
-        ?float $amount = null
-    ): void {
-        if (empty($this->app->options()->ocSendEarnAlerts)) {
-            return;
-        }
-        try {
-            $receiver = $this->app->em()->find('XF:User', $userId);
-            if (!$receiver) {
-                return;
-            }
-            $decimals = (int)($eventRow['decimals'] ?? 2);
-            if ($reason === null) {
-                $reason = Ledger::label($trigger);
-            }
-            $extra = [
-                'amount' => round($amount ?? (float)$eventRow['amount'], $decimals),
-                'currency_id' => (int)$eventRow['currency_id'],
-                'currency_title' => (string)($eventRow['currency_title'] ?? 'Credits'),
-                'prefix' => (string)($eventRow['currency_prefix'] ?? ''),
-                'suffix' => (string)($eventRow['currency_suffix'] ?? ''),
-                'decimals' => $decimals,
-                'reason' => $reason,
-            ];
-            $this->app->repository('XF:UserAlert')->alertFromUser(
-                $receiver,
-                $sender,
-                'user',
-                $userId,
-                'oc_earn',
-                $extra,
-                ['dependsOnAddOnId' => 'OpenCredits/Credits']
-            );
-        } catch (\Throwable $e) {
-            \XF::logException($e, false, 'OpenCredits earn alert failed: ');
-        }
+    public function earnAlert(): EarnAlert
+    {
+        return new EarnAlert($this->app);
     }
 
     /**
@@ -463,19 +421,17 @@ class Transact extends AbstractService
             $this->fireAdjustEvent([$toUserId, $currencyId, $amount, Ledger::TRIGGER_TRANSFER, $fromUserId]);
             $sender = $this->app->em()->find('XF:User', $fromUserId);
             $currency = $this->app->em()->find('OpenCredits\Credits:Currency', $currencyId);
-            $this->sendEarnAlert(
-                $toUserId,
-                [
-                    'amount' => $amount,
-                    'currency_id' => $currencyId,
-                    'decimals' => $currency ? (int)$currency->decimals : 2,
-                    'currency_title' => $currency ? (string)$currency->title : 'Credits',
-                    'currency_prefix' => $currency ? (string)$currency->prefix : '',
-                    'currency_suffix' => $currency ? (string)$currency->suffix : '',
-                ],
-                Ledger::TRIGGER_TRANSFER,
-                $sender ?: null,
-                'Transfer from ' . ($sender ? $sender->username : 'a member')
+            $this->earnAlert()->send(
+                userId: $toUserId,
+                amount: $amount,
+                currencyId: $currencyId,
+                currencyTitle: $currency ? (string)$currency->title : 'Credits',
+                prefix: $currency ? (string)$currency->prefix : '',
+                suffix: $currency ? (string)$currency->suffix : '',
+                decimals: $currency ? (int)$currency->decimals : 2,
+                trigger: Ledger::TRIGGER_TRANSFER,
+                sender: $sender ?: null,
+                reason: 'Transfer from ' . ($sender ? $sender->username : 'a member')
             );
             return true;
         } catch (\Throwable $e) {
