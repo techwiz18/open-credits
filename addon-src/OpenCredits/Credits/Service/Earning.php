@@ -77,6 +77,9 @@ class Earning
         if (!$rows) {
             return false;
         }
+        if (!$this->isEventEligible($context)) {
+            return false;
+        }
 
         $groupIds = $context->userGroupIds;
         if ($groupIds === [] && $this->needsGroups($rows)) {
@@ -136,6 +139,23 @@ class Earning
             }
         }
         return $applied;
+    }
+
+    /**
+     * Raw event facts: only visible, counted, non-self events award. Inserts
+     * award; updates award only for a thread/post becoming visible, since
+     * re-saving visible content or editing another entity must not pay again.
+     */
+    protected function isEventEligible(EarningContext $context): bool
+    {
+        if (!$context->isVisible || !$context->isCounted || $context->isSelfReaction) {
+            return false;
+        }
+        if (!$context->isInsert) {
+            return !$context->wasVisible
+                && in_array($context->trigger, [Ledger::TRIGGER_THREAD, Ledger::TRIGGER_POST], true);
+        }
+        return true;
     }
 
     /**

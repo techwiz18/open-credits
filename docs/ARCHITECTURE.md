@@ -11,10 +11,10 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 |---|---|
 | `addon.json` | Add-on meta. Current: 1.0.0 / 1000070. Requires XF 2.3.0+, PHP 8.2+ |
 | `Setup.php` | Install/upgrade/uninstall steps. Owns schema + seed data |
-| `Listener.php` | All code-event listener callbacks (no business logic) |
+| `Listener.php` | All code-event listener callbacks (no business logic); maps entity events into `EarningContext` raw facts and never decides award eligibility |
 | `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `Earning`, `LedgerWrite`, `InflationMint`, `DemurrageRunner`, `BackfillRunner` and `HistoryPrune` modules and keeps the public API integrators call |
-| `Service/Earning.php` | **The one award decision chain**: takes an `EarningContext` with raw visibility/first-post facts and owns visibility, first-post and forum/group scope, daily caps, dedupe keys, inflation/faucet clamp requests and award alert dispatch. Account standing is enforced by the shared award write on the same locked user row as the ledger movement. `Transact::awardByTrigger()` and `Transact::award()` delegate here |
-| `Service/EarningContext.php` | Immutable award context: trigger, member, content, node, group ids, dedupe key, and raw `isVisible`/`isFirstPost` facts defaulting to visible and not a first post |
+| `Service/Earning.php` | **The one award decision chain**: takes an `EarningContext` with raw event facts (visibility, first-post, insert/update transition, counted/self reaction) and owns event eligibility, forum/group scope, daily caps, dedupe keys, inflation/faucet clamp requests and award alert dispatch. Account standing is enforced by the shared award write on the same locked user row as the ledger movement. `Transact::awardByTrigger()` and `Transact::award()` delegate here |
+| `Service/EarningContext.php` | Immutable award context: trigger, member, content, node, group ids, dedupe key, and raw event facts (`isVisible`, `isFirstPost`, `isInsert`, `wasVisible`, `isCounted`, `isSelfReaction`) defaulting to a visible, counted, non-self insert that is not a first post |
 | `Service/LedgerWrite.php` | **The one runtime author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; `rebuildBalances()` recomputes cached balances and the mirror for rebuilds, and `purgeBalance()` drops a deleted member's row. Callers own the transaction and the post-commit event, and every write drops the request cache. Only one-time `Setup` migrations write balances outside it |
 | `Service/InflationMint.php` | **The shared member-mint seam in front of `LedgerWrite`**: owns inflation settings and applicability, the locked balance and daily-faucet allowance reads, the clamp verdict, the `LedgerWrite::commit()` call, and the faucet row recorded inside the caller's transaction only after a successful commit. Redeem uses its all-or-nothing mode; member-facing adjustments use its partial-credit mode and track the faucet ledger whenever inflation is enabled (trusted adjustments bypass inflation). Callers own the transaction, user/code locks and post-commit event |
 | `Service/RequestCache.php` | **The one request-scoped memo**: balance rows, active event rows, the primary currency id, the charge price/unlock-count state and the per-request `ContentCharge` instance. Writes call `invalidate()`; tests call `reset()` |
@@ -92,10 +92,10 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 
 | Code event (hint) | Listener method | Trigger awarded to |
 |---|---|---|
-| `entity_post_save` (`XF\Entity\Thread`) | `threadEntityPostSave` | author, on visible insert |
-| `entity_post_save` (`XF\Entity\Post`) | `postEntityPostSave` | author, on visible insert, skips position 0 |
-| `entity_post_save` (`XF\Entity\ReactionContent`) | `reactionContentEntityPostSave` | content author, only if `is_counted` and not self-reaction |
-| `entity_post_save` (`XF\Entity\User`) | `userEntityPostSave` | new user, on insert |
+| `entity_post_save` (`XF\Entity\Thread`) | `threadEntityPostSave` | maps state/insert/transition/node facts; `Earning` awards visible inserts and visible transitions |
+| `entity_post_save` (`XF\Entity\Post`) | `postEntityPostSave` | maps state/insert/transition/position/node facts; `Earning` awards visible inserts and transitions, skips position 0 |
+| `entity_post_save` (`XF\Entity\ReactionContent`) | `reactionContentEntityPostSave` | maps insert/counted/self/reactor/node facts; `Earning` awards counted non-self inserts once per reactor |
+| `entity_post_save` (`XF\Entity\User`) | `userEntityPostSave` | maps the insert fact; `Earning` awards new users and enforces standing on the locked row |
 | `visitor_setup` (no hint) | `visitorSetup` | logged-in valid user, via `awardDailyLoginIfNeeded` (once/day) |
 | `entity_structure` (`XF\Entity\User`) | `userEntityStructure` | exposes `oc_credits` on the User entity |
 | `criteria_user` (no hint) | `userCriteria` | rules `oc_credits_more` (>=) / `oc_credits_fewer` (<) |
@@ -105,12 +105,15 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 All earning paths funnel into `Service/Earning` through
 `Transact::award(EarningContext $context)`; `Transact::awardByTrigger()` keeps
 its documented signature as a thin delegate that builds a context with the
-default raw facts (visible, not a first post). `Earning` awards EVERY active
-event for the trigger (so overlapping per-currency events stack), owning
-visibility/first-post and forum/group scope, daily caps, dedupe keys, the
-inflation/faucet clamp request and award alert dispatch, then writes through
-the shared award transaction. Account standing is checked on the same locked
-`xf_user` row as that movement; privileged `adjust()` remains ungated.
+default raw facts (visible, counted, non-self insert, not a first post). The
+listener maps each entity event into those raw facts only; `Earning` makes
+the eligibility call. `Earning` awards EVERY active event for the trigger (so
+overlapping per-currency events stack), owning insert/visibility-transition
+and reaction fact eligibility, first-post and forum/group scope, daily caps,
+dedupe keys, the inflation/faucet clamp request and award alert dispatch, then
+writes through the shared award transaction. Account standing is checked on
+the same locked `xf_user` row as that movement; privileged `adjust()` remains
+ungated.
 Amounts are quantized to each currency's decimals before any check; dust that
 rounds to zero is refused. Reaction awards carry a per-reactor dedupe key, so
 un-react/re-react cycles pay once per reactor per content. Threads/replies
@@ -305,10 +308,13 @@ change fires the `oc_credits_adjust` code event with
   `ContentCharge`, `ChargeAccess`, `WalletView`), constructed
   directly or through a `Transact` factory. You do not need `\XF::app()->service()` for it.
 * Award decisions go through `Service/Earning` via `EarningContext` with raw
-  visibility/first-post facts; no caller passes hardcoded scope booleans.
-  `AwardScope` and `InflationClamp` stay internal seams shared with backfill
-  and redemption. Award standing is enforced on the locked user row by the
-  shared award write; privileged `Transact::adjust()` keeps its ungated default.
+  event facts (visibility, first-post, insert/transition, counted/self
+  reaction); `Listener` maps events into facts only and never branches on
+  eligibility or calls `AccountStanding` for awards. No caller passes
+  hardcoded scope booleans. `AwardScope` and `InflationClamp` stay internal
+  seams shared with backfill and redemption. Award standing is enforced on the
+  locked user row by the shared award write; privileged `Transact::adjust()`
+  keeps its ungated default.
 * Presentation decisions for the wallet live in `Service/WalletView`, not in
   the controller, entity getters, widget or templates. Add a view rule there so
   the wallet, profile pane and leaderboard cannot drift.

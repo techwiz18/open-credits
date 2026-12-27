@@ -22,7 +22,11 @@ final class EarningContext
         public readonly array $userGroupIds = [],
         public readonly ?string $dedupeKey = null,
         public readonly bool $isVisible = true,
-        public readonly bool $isFirstPost = false
+        public readonly bool $isFirstPost = false,
+        public readonly bool $isInsert = true,
+        public readonly bool $wasVisible = false,
+        public readonly bool $isCounted = true,
+        public readonly bool $isSelfReaction = false
     ) {
     }
 }

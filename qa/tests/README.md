@@ -171,6 +171,11 @@ Covered today:
 - `AwardEligibilityTest` — banned, rejected, and disabled members earn nothing
   from any trigger, while valid and awaiting-approval members earn normally;
   ineligible members also leave no daily-claim marker behind.
+- `ListenerAwardTest` — the entity-event listener boundary: hidden threads and
+  replies, first-post skipping, approval transitions, visible resaves, threaded
+  forum-node scope, counted/self reactions, per-reactor dedupe across
+  un-react/re-react, reaction node resolution, and registration standing
+  (active/unapproved vs banned/rejected/disabled) through real entity saves.
 - `EarningTest` — the earning module's award entry points: locked-row standing
   over a stale cached entity, context visibility/first-post defaults, forum and
   group scope, shared daily caps and dedupe, cap/faucet clamping, award alert

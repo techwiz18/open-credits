@@ -40,6 +40,49 @@ class EarningModuleTest extends TestCase
         $this->assertTrue($raw->isFirstPost);
     }
 
+    public function testContextCarriesRawEventFacts(): void
+    {
+        $default = new EarningContext('thread', 7);
+        $this->assertTrue($default->isInsert);
+        $this->assertFalse($default->wasVisible);
+        $this->assertTrue($default->isCounted);
+        $this->assertFalse($default->isSelfReaction);
+
+        $update = new EarningContext('thread', 7, isInsert: false, wasVisible: true);
+        $this->assertFalse($update->isInsert);
+        $this->assertTrue($update->wasVisible);
+    }
+
+    public function testRawEventFactsGateTheAward(): void
+    {
+        $cases = [
+            'visible insert' => [new EarningContext('thread', 7), true],
+            'hidden insert' => [new EarningContext('thread', 7, isVisible: false), false],
+            'thread visibility transition' => [new EarningContext('thread', 7, isInsert: false, wasVisible: false), true],
+            'thread visible resave' => [new EarningContext('thread', 7, isInsert: false, wasVisible: true), false],
+            'post visibility transition' => [new EarningContext('post', 7, isInsert: false, wasVisible: false), true],
+            'post visible resave' => [new EarningContext('post', 7, isInsert: false, wasVisible: true), false],
+            'reaction insert counted' => [new EarningContext('reaction_received', 7, isCounted: true), true],
+            'reaction uncounted' => [new EarningContext('reaction_received', 7, isCounted: false), false],
+            'self reaction' => [new EarningContext('reaction_received', 7, isSelfReaction: true), false],
+            'reaction update' => [new EarningContext('reaction_received', 7, isInsert: false), false],
+            'register insert' => [new EarningContext('register', 7), true],
+            'register update' => [new EarningContext('register', 7, isInsert: false), false],
+        ];
+        foreach ($cases as $label => [$context, $expected]) {
+            $recorder = new EarningTestRecorder();
+            $earning = $this->makeEarning(
+                new EarningTestDb(),
+                $recorder,
+                function (): array {
+                    return [$this->row()];
+                }
+            );
+            $this->assertSame($expected, $earning->award($context), $label);
+            $this->assertCount($expected ? 1 : 0, $recorder->applied, $label);
+        }
+    }
+
     public function testHiddenAndFirstPostContextsSkipTheWholeChain(): void
     {
         $db = new EarningTestDb();

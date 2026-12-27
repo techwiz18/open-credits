@@ -4,6 +4,7 @@ namespace OpenCredits\Credits;
 
 use OpenCredits\Credits\Service\AccountStanding;
 use OpenCredits\Credits\Service\AwardScope;
+use OpenCredits\Credits\Service\EarningContext;
 use OpenCredits\Credits\Service\Ledger;
 use OpenCredits\Credits\Service\RequestCache;
 use OpenCredits\Credits\Service\Transact;
@@ -42,32 +43,22 @@ class Listener
 
     public static function threadEntityPostSave(Entity $entity)
     {
-        $visibleNow = $entity->get('discussion_state') === 'visible';
-        $isNewVisible = $entity->isInsert() && $visibleNow;
-        // Approve-after-moderation: award on the transition, once (inserts
-        // already paid, so only fire when the previous state hid it).
-        $becameVisible = !$entity->isInsert() && $visibleNow
-            && $entity->getPreviousValue('discussion_state') !== 'visible';
-        if ((!$isNewVisible && !$becameVisible)) {
-            return;
-        }
-        self::applyTrigger(Ledger::TRIGGER_THREAD, (int)$entity->user_id, (int)$entity->thread_id, 'thread', (int)$entity->get('node_id'),
-            'thread:' . (int)$entity->thread_id);
+        self::applyContext(new EarningContext(
+            trigger: Ledger::TRIGGER_THREAD,
+            userId: (int)$entity->user_id,
+            contentId: (int)$entity->thread_id,
+            contentType: 'thread',
+            nodeId: (int)$entity->get('node_id'),
+            dedupeKey: 'thread:' . (int)$entity->thread_id,
+            isVisible: $entity->get('discussion_state') === 'visible',
+            isInsert: $entity->isInsert(),
+            wasVisible: !$entity->isInsert()
+                && $entity->getPreviousValue('discussion_state') === 'visible'
+        ));
     }
 
     public static function postEntityPostSave(Entity $entity)
     {
-        $visibleNow = $entity->get('message_state') === 'visible';
-        $isNewVisible = $entity->isInsert() && $visibleNow;
-        $becameVisible = !$entity->isInsert() && $visibleNow
-            && $entity->getPreviousValue('message_state') !== 'visible';
-        if (!$isNewVisible && !$becameVisible) {
-            return;
-        }
-        // Skip first post of a thread (already awarded as thread event)
-        if ((int)$entity->position === 0) {
-            return;
-        }
         $nodeId = 0;
         if (self::needsForumContext(Ledger::TRIGGER_POST)) {
             try {
@@ -77,25 +68,30 @@ class Listener
                 \XF::logException($e, false, 'OpenCredits post forum lookup failed: ');
             }
         }
-        self::applyTrigger(Ledger::TRIGGER_POST, (int)$entity->user_id, (int)$entity->post_id, 'post', $nodeId,
-            'post:' . (int)$entity->post_id);
+        self::applyContext(new EarningContext(
+            trigger: Ledger::TRIGGER_POST,
+            userId: (int)$entity->user_id,
+            contentId: (int)$entity->post_id,
+            contentType: 'post',
+            nodeId: $nodeId,
+            dedupeKey: 'post:' . (int)$entity->post_id,
+            isVisible: $entity->get('message_state') === 'visible',
+            isFirstPost: (int)$entity->position === 0,
+            isInsert: $entity->isInsert(),
+            wasVisible: !$entity->isInsert()
+                && $entity->getPreviousValue('message_state') === 'visible'
+        ));
     }
 
     public static function userEntityPostSave(Entity $entity)
     {
-        if (!$entity->isInsert()) {
-            return;
-        }
-        // Award only real accounts: never seed banned/rejected/disabled users.
-        // Unapproved states (moderated, email_confirm) still earn so the bonus
-        // is waiting when the account activates.
-        if (!AccountStanding::canEarn(
-            (string)$entity->get('user_state'),
-            !empty($entity->get('is_banned'))
-        )) {
-            return;
-        }
-        self::applyTrigger(Ledger::TRIGGER_REGISTER, (int)$entity->user_id, (int)$entity->user_id, 'user');
+        self::applyContext(new EarningContext(
+            trigger: Ledger::TRIGGER_REGISTER,
+            userId: (int)$entity->user_id,
+            contentId: (int)$entity->user_id,
+            contentType: 'user',
+            isInsert: $entity->isInsert()
+        ));
     }
 
     public static function userEntityStructure(EntityManager $em, Structure &$structure)
@@ -108,27 +104,24 @@ class Listener
 
     public static function reactionContentEntityPostSave(Entity $entity)
     {
-        if (!$entity->isInsert() || !$entity->get('is_counted')) {
-            return;
-        }
         $authorId = (int)$entity->get('content_user_id');
         $reactorId = (int)$entity->get('reaction_user_id');
-        if ($authorId <= 0 || $authorId === $reactorId) {
-            return;
-        }
         $contentType = (string)$entity->get('content_type');
         $contentId = (int)$entity->get('content_id');
         // One award per reactor per content: un-react is a row delete, so a
         // re-react would otherwise pay again without limit.
         $dedupeKey = Ledger::NOTE_REACTION_PREFIX . $reactorId;
-        self::applyTrigger(
-            Ledger::TRIGGER_REACTION,
-            $authorId,
-            $contentId,
-            $contentType,
-            self::resolveReactionNodeId($contentType, $contentId),
-            $dedupeKey
-        );
+        self::applyContext(new EarningContext(
+            trigger: Ledger::TRIGGER_REACTION,
+            userId: $authorId,
+            contentId: $contentId,
+            contentType: $contentType,
+            nodeId: self::resolveReactionNodeId($contentType, $contentId),
+            dedupeKey: $dedupeKey,
+            isInsert: $entity->isInsert(),
+            isCounted: (bool)$entity->get('is_counted'),
+            isSelfReaction: $authorId === $reactorId
+        ));
     }
 
     protected static function resolveReactionNodeId(string $contentType, int $contentId): int
@@ -223,24 +216,15 @@ class Listener
         $deletes['xf_oc_daily_claim'] = 'user_id = ?';
     }
 
-    protected static function applyTrigger(
-        string $trigger,
-        int $userId,
-        int $contentId = 0,
-        string $contentType = '',
-        int $nodeId = 0,
-        ?string $dedupeKey = null
-    ): void {
-        if ($userId <= 0) {
-            return;
-        }
+    protected static function applyContext(EarningContext $context): void
+    {
         try {
             $app = \XF::app();
             /** @var Transact $svc */
             $svc = $app->service('OpenCredits\Credits:Transact');
-            $svc->awardByTrigger($trigger, $userId, $contentId, $contentType, $nodeId, [], $dedupeKey);
+            $svc->award($context);
         } catch (\Throwable $e) {
-            \XF::logException($e, false, "OpenCredits trigger {$trigger} failed: ");
+            \XF::logException($e, false, "OpenCredits trigger {$context->trigger} failed: ");
         }
     }
 }
