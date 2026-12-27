@@ -308,9 +308,9 @@ class Transact extends AbstractService
 
     /**
      * Current balance for a user/currency, read directly (missing row = 0).
-     * Integrators: check this before charging (adjust() itself never
-     * overdraw-blocks — privileged code only). Note the check holds no lock,
-     * so re-verify after any concurrent writes if exactness matters.
+     * Integrators: check this before charging if you need a pre-write
+     * balance; adjust() still enforces the currency's allow_negative policy.
+     * Note the check holds no lock, so re-verify after concurrent writes.
      */
     public function getBalance(int $userId, int $currencyId): float
     {
@@ -328,6 +328,8 @@ class Transact extends AbstractService
      * earning paths: it clamps the credit to the primary currency's balance
      * cap and daily faucet. Admin/integrator calls leave it false (trusted).
      * $credited receives the amount actually credited (after clamping).
+     * Both the mint clamp/faucet row and the ledger write go through
+     * InflationMint and LedgerWrite under the currency's overdraft policy.
      */
     public function adjust(int $userId, int $currencyId, float $amount, string $trigger, int $contentId = 0, string $note = '', string $contentType = '', bool $respectInflation = false, &$credited = null): bool
     {
@@ -349,78 +351,43 @@ class Transact extends AbstractService
             // Inactive currencies fail closed: awards skip them upstream and
             // direct writes are refused here.
             $currency = $db->fetchRow(
-                'SELECT decimals, active, allow_negative FROM xf_oc_currency WHERE currency_id = ?',
+                'SELECT decimals, active FROM xf_oc_currency WHERE currency_id = ?',
                 $currencyId
             );
             if (!$currency || !(int)$currency['active']) {
                 $db->rollBack();
                 return false;
             }
-            $amount = round($amount, (int)$currency['decimals']);
+            $decimals = (int)$currency['decimals'];
+            $amount = round($amount, $decimals);
             if ($amount == 0.0) {
                 $db->rollBack();
                 return false;
             }
-            $faucetDayStart = 0;
-            if ($respectInflation && $amount > 0 && $this->inflationMint()->applies($currencyId)) {
-                $settings = $this->inflationMint()->settings();
-                if ($settings['enabled']) {
-                    $balance = (float)$db->fetchOne(
-                        'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
-                        [$userId, $currencyId]
-                    );
-                    // The faucet ledger counts exactly what member mints
-                    // credited today — never event rows, so duplicating,
-                    // disabling, or deleting an event mid-day cannot move
-                    // the allowance, and custom integrator triggers count
-                    // the same as built-in ones. Tracked whenever inflation
-                    // is enabled so switching the faucet on mid-day still
-                    // sees this morning's earnings.
-                    $faucetDayStart = self::dayStart();
-                    $earnedToday = 0.0;
-                    if ($settings['faucet'] > 0) {
-                        $earnedToday = (float)$db->fetchOne(
-                            'SELECT COALESCE(amount, 0) FROM xf_oc_faucet'
-                            . ' WHERE user_id = ? AND currency_id = ? AND day_start = ? FOR UPDATE',
-                            [$userId, $currencyId, $faucetDayStart]
-                        );
-                    }
-                    $amount = InflationClamp::credited(
-                        $amount,
-                        $balance,
-                        $earnedToday,
-                        $settings['cap'],
-                        $settings['faucet'],
-                        (int)$currency['decimals']
-                    );
-                    if ($amount <= 0.0) {
-                        $db->rollBack();
-                        return false;
-                    }
-                }
-            }
-            if (!$this->allowsResultingBalance($userId, $currencyId, $amount, (int)$currency['allow_negative'])) {
+            $committed = null;
+            $verdict = $this->inflationMint()->commitPartial(
+                $userId,
+                $currencyId,
+                $amount,
+                $decimals,
+                [
+                    'trigger' => $trigger,
+                    'content_type' => $contentType,
+                    'content_id' => $contentId,
+                    'note' => $note,
+                    'overdraft' => 'currency',
+                ],
+                $respectInflation,
+                $committed
+            );
+            if ($verdict !== 'ok') {
                 $db->rollBack();
                 return false;
             }
-            $this->applyBalanceDelta($userId, $currencyId, $amount);
-            $db->insert('xf_oc_transaction', [
-                'user_id' => $userId,
-                'currency_id' => $currencyId,
-                'amount' => $amount,
-                'trigger' => substr($trigger, 0, 50),
-                'content_type' => substr($contentType, 0, 25),
-                'content_id' => $contentId,
-                'note' => substr($note, 0, 255),
-                'log_date' => \XF::$time,
-            ]);
-            if ($faucetDayStart > 0) {
-                $this->trackFaucetMint($userId, $currencyId, $faucetDayStart, $amount);
-            }
             $db->commit();
-            $credited = $amount;
+            $credited = $committed;
             $this->requestCache()->invalidate();
-            $this->fireAdjustEvent([$userId, $currencyId, $amount, $trigger, $contentId]);
+            $this->fireAdjustEvent([$userId, $currencyId, $committed, $trigger, $contentId]);
             return true;
         } catch (\Throwable $e) {
             $db->rollBack();
@@ -481,10 +448,8 @@ class Transact extends AbstractService
     }
 
     /**
-     * Records a member mint in the daily faucet ledger. Must run inside the
-     * caller's transaction so the row commits with the award. Redeem tracks
-     * through InflationMint; adjust() still writes its row here until it
-     * moves onto the shared module.
+     * Legacy faucet-row helper kept until the post-cutover cleanup lands.
+     * Both redeem() and adjust() now track through InflationMint.
      */
     protected function trackFaucetMint(int $userId, int $currencyId, int $dayStart, float $amount): void
     {
