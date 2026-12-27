@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OpenCredits\Credits\Tests\Unit;
 
+use OpenCredits\Credits\Service\EarnAlert;
 use OpenCredits\Credits\Service\Earning;
 use OpenCredits\Credits\Service\EarningContext;
 use OpenCredits\Credits\Service\Ledger;
@@ -97,7 +98,7 @@ class EarningModuleTest extends TestCase
         $this->assertFalse($earning->award(new EarningContext('post', 7, isFirstPost: true)));
         $this->assertSame(2, $rowsRead, 'Events are still looked up, then refused by scope.');
         $this->assertSame([], $recorder->applied);
-        $this->assertSame([], $recorder->alerts);
+        $this->assertSame([], $recorder->alerts->sent);
         $this->assertSame([], $db->reads);
     }
 
@@ -108,6 +109,10 @@ class EarningModuleTest extends TestCase
             'usergroup_ids' => '[3]',
             'max_per_day' => 0,
             'send_alert' => 1,
+            'decimals' => 3,
+            'currency_title' => 'Tokens',
+            'currency_prefix' => 'T',
+            'currency_suffix' => 'c',
         ]);
         $db = new EarningTestDb();
         $recorder = new EarningTestRecorder();
@@ -129,8 +134,19 @@ class EarningModuleTest extends TestCase
         $this->assertSame('', $recorder->applied[0]['args'][5]);
         $this->assertSame('', $recorder->applied[0]['args'][6]);
         $this->assertTrue($recorder->applied[0]['args'][7], 'Awards always request the inflation clamp.');
-        $this->assertCount(1, $recorder->alerts);
-        $this->assertSame([7, $row, 'post', 4.0], $recorder->alerts[0]);
+        $this->assertCount(1, $recorder->alerts->sent);
+        $this->assertSame([
+            'userId' => 7,
+            'amount' => 4.0,
+            'currencyId' => 1,
+            'currencyTitle' => 'Tokens',
+            'prefix' => 'T',
+            'suffix' => 'c',
+            'decimals' => 3,
+            'trigger' => 'post',
+            'sender' => null,
+            'reason' => null,
+        ], $recorder->alerts->sent[0]);
 
         // Explicit context groups also satisfy scope without the app lookup.
         $explicit = $this->makeEarning($db, $recorder, function () use ($row): array {
@@ -174,7 +190,23 @@ class EarningModuleTest extends TestCase
         });
 
         $this->assertFalse($earning->award(new EarningContext('post', 7)));
-        $this->assertSame([], $recorder->alerts, 'A refused award (locked-row standing) sends no alert.');
+        $this->assertSame([], $recorder->alerts->sent, 'A refused award (locked-row standing) sends no alert.');
+    }
+
+    public function testUnflaggedAwardDoesNotSendAlert(): void
+    {
+        $row = $this->row(['send_alert' => 0]);
+        $recorder = new EarningTestRecorder();
+        $earning = $this->makeEarning(
+            new EarningTestDb(),
+            $recorder,
+            function () use ($row): array {
+                return [$row];
+            }
+        );
+
+        $this->assertTrue($earning->award(new EarningContext('post', 7)));
+        $this->assertSame([], $recorder->alerts->sent);
     }
 
     public function testNonPositiveUserDoesNotReadEvents(): void
@@ -472,14 +504,14 @@ class EarningModuleTest extends TestCase
             return 4.0;
         };
 
+        $recorder->alerts = new EarningTestAlerts();
+
         return new Earning(
             $db,
             $app,
             $eventRows,
             $applyAward,
-            static function (int $userId, array $row, string $trigger, float $credited) use ($recorder): void {
-                $recorder->alerts[] = [$userId, $row, $trigger, $credited];
-            },
+            $recorder->alerts,
             static function (): int {
                 return 86400;
             },
@@ -498,8 +530,43 @@ class EarningTestRecorder
     /** @var array<int, array{args: array<int, mixed>}> */
     public array $applied = [];
 
-    /** @var array<int, array<int, mixed>> */
-    public array $alerts = [];
+    public EarningTestAlerts $alerts;
+}
+
+class EarningTestAlerts extends EarnAlert
+{
+    /** @var array<int, array<string, mixed>> */
+    public array $sent = [];
+
+    public function __construct()
+    {
+    }
+
+    public function send(
+        int $userId,
+        float $amount,
+        int $currencyId,
+        string $currencyTitle,
+        string $prefix,
+        string $suffix,
+        int $decimals,
+        string $trigger,
+        ?\XF\Entity\User $sender = null,
+        ?string $reason = null
+    ): void {
+        $this->sent[] = [
+            'userId' => $userId,
+            'amount' => $amount,
+            'currencyId' => $currencyId,
+            'currencyTitle' => $currencyTitle,
+            'prefix' => $prefix,
+            'suffix' => $suffix,
+            'decimals' => $decimals,
+            'trigger' => $trigger,
+            'sender' => $sender,
+            'reason' => $reason,
+        ];
+    }
 }
 
 class EarningTestDb

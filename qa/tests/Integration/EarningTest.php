@@ -25,6 +25,9 @@ class EarningTest extends IntegrationTestCase
     protected int $userId = 0;
     protected int $currencyId = 0;
 
+    /** @var int[] Throwaway currencies created by a test. */
+    protected array $currencies = [];
+
     /** @var array<string, mixed> */
     protected array $originalOptions = [];
 
@@ -89,6 +92,12 @@ class EarningTest extends IntegrationTestCase
         if ($this->db && $this->userId) {
             $this->clearMemberRows();
             $this->deleteTriggerEvents();
+        }
+        if ($this->db && $this->currencies) {
+            $in = implode(',', array_map('intval', $this->currencies));
+            $this->db->query("DELETE FROM xf_oc_currency WHERE currency_id IN ({$in})");
+            $this->currencies = [];
+            \XF::em()->clearEntityCache();
         }
         $options = \XF::app()->options();
         foreach ($this->originalOptions as $key => $value) {
@@ -284,6 +293,8 @@ class EarningTest extends IntegrationTestCase
         $this->assertSame('user', $alert['content_type']);
         $this->assertSame($this->userId, (int)$alert['content_id']);
         $this->assertSame($this->userId, (int)$alert['alerted_user_id']);
+        $this->assertSame(0, (int)$alert['user_id'], 'Award alerts have no sender.');
+        $this->assertSame('', $alert['username']);
         $this->assertSame('oc_earn', $alert['action']);
         $this->assertSame('OpenCredits/Credits', $alert['depends_on_addon_id']);
 
@@ -320,6 +331,43 @@ class EarningTest extends IntegrationTestCase
 
         $this->assertTrue($this->transact->awardByTrigger(self::TRIGGER, $this->userId));
         $this->assertSame([], $this->alertRows(), 'The event send_alert flag gates the alert.');
+    }
+
+    public function testAwardAlertRoundsCreditedAmountToCurrencyDecimals(): void
+    {
+        $options = \XF::app()->options();
+        $options->ocSendEarnAlerts = 1;
+        $currencyId = $this->createCurrency('OC Award Alert', 'A', 'z', 0);
+        $trigger = self::TRIGGER . '_round';
+        $this->db->insert('xf_oc_event', [
+            'currency_id' => $currencyId,
+            'trigger' => $trigger,
+            'amount' => 10.6,
+            'max_per_day' => 0,
+            'active' => 1,
+            'send_alert' => 1,
+        ]);
+        RequestCache::reset();
+
+        $this->assertTrue($this->transact->awardByTrigger($trigger, $this->userId));
+
+        $alerts = $this->alertRows();
+        $this->assertCount(1, $alerts);
+        $alert = $alerts[0];
+        $this->assertSame(0, (int)$alert['user_id']);
+        $this->assertSame('', $alert['username']);
+        $extra = json_decode((string)$alert['extra_data'], true);
+        $this->assertSame(
+            ['amount', 'currency_id', 'currency_title', 'prefix', 'suffix', 'decimals', 'reason'],
+            array_keys($extra)
+        );
+        $this->assertEqualsWithDelta(11.0, (float)$extra['amount'], 0.0001);
+        $this->assertSame($currencyId, (int)$extra['currency_id']);
+        $this->assertSame('OC Award Alert', $extra['currency_title']);
+        $this->assertSame('A', $extra['prefix']);
+        $this->assertSame('z', $extra['suffix']);
+        $this->assertSame(0, (int)$extra['decimals']);
+        $this->assertSame(Ledger::label($trigger), $extra['reason']);
     }
 
     public function testPrivilegedAdjustStillIgnoresStanding(): void
@@ -384,9 +432,28 @@ class EarningTest extends IntegrationTestCase
     protected function deleteTriggerEvents(): void
     {
         $this->db->query(
-            'DELETE FROM xf_oc_event WHERE `trigger` LIKE ? AND currency_id = ?',
-            ['octest_earn%', $this->currencyId]
+            'DELETE FROM xf_oc_event WHERE `trigger` LIKE ?',
+            ['octest_earn%']
         );
+    }
+
+    protected function createCurrency(string $title, string $prefix, string $suffix, int $decimals): int
+    {
+        $this->db->insert('xf_oc_currency', [
+            'title' => $title,
+            'prefix' => $prefix,
+            'suffix' => $suffix,
+            'decimals' => $decimals,
+            'allow_negative' => 0,
+            'active' => 1,
+            'is_primary' => 0,
+            'visible' => 1,
+        ]);
+        $currencyId = (int)$this->db->lastInsertId();
+        $this->currencies[] = $currencyId;
+        \XF::em()->clearEntityCache();
+
+        return $currencyId;
     }
 
     private function removeThrowawayUser(): void

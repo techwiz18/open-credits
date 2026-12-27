@@ -37,8 +37,8 @@ class Earning
      */
     protected $applyAward;
 
-    /** @var callable(int, array, string, float): void Sends an award alert. */
-    protected $dispatchAlert;
+    /** @var EarnAlert The one owner of earn-alert payloads and delivery. */
+    protected $alerts;
 
     /** @var callable(): int Start of the current earning day. */
     protected $dayStart;
@@ -54,7 +54,7 @@ class Earning
      * @param mixed $app
      * @param callable(string): array $eventRows
      * @param callable(int, int, float, string, int, string, string, bool): ?float $applyAward
-     * @param callable(int, array, string, float): void $dispatchAlert
+     * @param EarnAlert $alerts
      * @param callable(): int $dayStart
      * @param callable(): int $primaryCurrencyId
      * @param callable(): array $inflationSettings
@@ -64,7 +64,7 @@ class Earning
         $app,
         callable $eventRows,
         callable $applyAward,
-        callable $dispatchAlert,
+        EarnAlert $alerts,
         callable $dayStart,
         callable $primaryCurrencyId,
         callable $inflationSettings
@@ -73,7 +73,7 @@ class Earning
         $this->app = $app;
         $this->eventRows = $eventRows;
         $this->applyAward = $applyAward;
-        $this->dispatchAlert = $dispatchAlert;
+        $this->alerts = $alerts;
         $this->dayStart = $dayStart;
         $this->primaryCurrencyId = $primaryCurrencyId;
         $this->inflationSettings = $inflationSettings;
@@ -151,7 +151,16 @@ class Earning
             if ($credited !== null) {
                 $applied = true;
                 if (!empty($row['send_alert'])) {
-                    call_user_func($this->dispatchAlert, $userId, $row, $context->trigger, (float)$credited);
+                    $this->alerts->send(
+                        userId: $userId,
+                        amount: (float)$credited,
+                        currencyId: (int)$row['currency_id'],
+                        currencyTitle: (string)($row['currency_title'] ?? 'Credits'),
+                        prefix: (string)($row['currency_prefix'] ?? ''),
+                        suffix: (string)($row['currency_suffix'] ?? ''),
+                        decimals: (int)($row['decimals'] ?? 2),
+                        trigger: $context->trigger
+                    );
                 }
             }
         }
