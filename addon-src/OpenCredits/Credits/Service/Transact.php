@@ -364,7 +364,7 @@ class Transact extends AbstractService
                 $db->rollBack();
                 return false;
             }
-            $committed = null;
+            $creditedAmount = null;
             $verdict = $this->inflationMint()->commitPartial(
                 $userId,
                 $currencyId,
@@ -378,16 +378,16 @@ class Transact extends AbstractService
                     'overdraft' => 'currency',
                 ],
                 $respectInflation,
-                $committed
+                $creditedAmount
             );
             if ($verdict !== 'ok') {
                 $db->rollBack();
                 return false;
             }
             $db->commit();
-            $credited = $committed;
+            $credited = $creditedAmount;
             $this->requestCache()->invalidate();
-            $this->fireAdjustEvent([$userId, $currencyId, $committed, $trigger, $contentId]);
+            $this->fireAdjustEvent([$userId, $currencyId, $creditedAmount, $trigger, $contentId]);
             return true;
         } catch (\Throwable $e) {
             $db->rollBack();

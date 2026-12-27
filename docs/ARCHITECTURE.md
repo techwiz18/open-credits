@@ -108,8 +108,9 @@ un-react/re-react cycles pay once per reactor per content. Threads/replies
 created under moderation award on the visible transition. Events may carry
 forum/usergroup restrictions (`xf_oc_event.forum_ids`, `usergroup_ids`);
 forum scoping applies to thread/post content, group scoping to all earn paths.
-Transfers floor at zero and never overdraw; `adjust()` stays unrestricted for
-admin tooling. Registration day skips the daily bonus (`register_date` check).
+Transfers floor at zero and never overdraw; `adjust()` obeys the currency's
+`allow_negative` policy (below). Registration day skips the daily bonus
+(`register_date` check).
 Rebuilds use `Transact::rebuildAllBalances()` (ledger → `xf_oc_balance` rows +
 primary mirror in `xf_user.oc_credits`).
 `Transact::getBalance()` reads the cached row (missing = 0). Every committed

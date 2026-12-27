@@ -160,8 +160,8 @@ class ContentCharge
                     return 'invalid_author';
                 }
             }
-            // Currency validity is checked before idempotency so a purchase
-            // already on file cannot bypass the inactive-price refusal.
+            // Currency/rounding checks stay before already_paid to keep the
+            // pre-cutover status order: inactive and zero-rounded prices win.
             $currency = $db->fetchRow(
                 'SELECT decimals, active FROM xf_oc_currency WHERE currency_id = ?',
                 $currencyId

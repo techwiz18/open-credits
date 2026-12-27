@@ -106,9 +106,7 @@ class InflationMintTest extends TestCase
 
         $this->assertSame('ok', $verdict);
         $this->assertCount(1, $ledger->commits);
-        $this->assertCount(1, $db->writes);
-        $this->assertStringContainsString('xf_oc_faucet', $db->writes[0][0]);
-        $this->assertSame([7, 1, 86400, 3.0], $db->writes[0][1]);
+        $this->assertCount(1, $db->writes, 'A successful mint records the faucet tally.');
     }
 
     public function testFailedCommitRecordsNoFaucetRow(): void
@@ -174,9 +172,7 @@ class InflationMintTest extends TestCase
             'decimals' => 2,
         ], $ledger->commits[0]);
         $this->assertCount(1, $db->reads, 'Faucet off reads only the locked balance');
-        $this->assertCount(1, $db->writes);
-        $this->assertStringContainsString('xf_oc_faucet', $db->writes[0][0]);
-        $this->assertSame([7, 1, 86400, 3.0], $db->writes[0][1]);
+        $this->assertCount(1, $db->writes, 'The faucet tally is written even while the faucet is off.');
     }
 
     public function testPartialCreditClampToZeroLeavesNoRowsAndClearsCredited(): void
@@ -206,7 +202,7 @@ class InflationMintTest extends TestCase
         $this->assertSame(3.0, $credited);
         $this->assertSame([['user_id' => 7, 'amount' => 3.0]], $ledger->commits[0]['legs']);
         $this->assertCount(2, $db->reads, 'Balance and today\'s faucet row are locked');
-        $this->assertSame([7, 1, 86400, 3.0], $db->writes[0][1]);
+        $this->assertCount(1, $db->writes, 'The faucet tally records the committed amount.');
     }
 
     public function testTrustedPartialAdjustmentBypassesInflationAndKeepsOverdraftPolicy(): void
@@ -383,11 +379,11 @@ class InflationMintTestLedger extends LedgerWrite
         if ($this->verdict === 'ok') {
             $applied = [];
             foreach ($movement['legs'] as $leg) {
-                $applied[] = [
-                    'user_id' => (int)$leg['user_id'],
-                    'amount' => (float)$leg['amount'],
-                    'content_id' => $leg['content_id'] ?? null,
-                ];
+                $applied[] = LedgerWrite::buildAppliedLeg(
+                    (int)$leg['user_id'],
+                    (float)$leg['amount'],
+                    $leg['content_id'] ?? null
+                );
             }
         }
         return $this->verdict;

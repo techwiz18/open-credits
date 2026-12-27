@@ -428,11 +428,11 @@ final class LedgerWriteSpy extends LedgerWrite
                 if ($this->decimals !== null) {
                     $amount = round($amount, $this->decimals);
                 }
-                $applied[] = [
-                    'user_id' => (int)$leg['user_id'],
-                    'amount' => $amount,
-                    'content_id' => $leg['content_id'] ?? null,
-                ];
+                $applied[] = LedgerWrite::buildAppliedLeg(
+                    (int)$leg['user_id'],
+                    $amount,
+                    $leg['content_id'] ?? null
+                );
             }
         }
         return $this->verdict;

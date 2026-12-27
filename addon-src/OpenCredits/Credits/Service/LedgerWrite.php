@@ -122,11 +122,7 @@ class LedgerWrite
                 return 'zero';
             }
             $userId = (int)$leg['user_id'];
-            $rows[] = [
-                'user_id' => $userId,
-                'amount' => $amount,
-                'content_id' => $leg['content_id'] ?? null,
-            ];
+            $rows[] = self::buildAppliedLeg($userId, $amount, $leg['content_id'] ?? null);
             // The floor applies to the member's net delta, not to each leg:
             // a movement may debit and credit the same member.
             $net[$userId] = ($net[$userId] ?? 0.0) + $amount;
@@ -204,31 +200,20 @@ class LedgerWrite
     {
         $db = $this->db;
         $bounded = $startAfterUserId !== null && $endUserId !== null;
-        if ($bounded) {
-            $db->query(
-                'DELETE FROM xf_oc_balance WHERE user_id > ? AND user_id <= ?',
-                [$startAfterUserId, $endUserId]
-            );
-            $stmt = $db->query(
-                'INSERT INTO xf_oc_balance (user_id, currency_id, balance)'
-                . ' SELECT combined.user_id, combined.currency_id, SUM(combined.amount) FROM ('
-                . 'SELECT user_id, currency_id, balance AS amount FROM xf_oc_snapshot WHERE user_id > ? AND user_id <= ?'
-                . ' UNION ALL SELECT user_id, currency_id, amount FROM xf_oc_transaction WHERE user_id > ? AND user_id <= ?'
-                . ') AS combined INNER JOIN xf_user AS u ON u.user_id = combined.user_id'
-                . ' GROUP BY combined.user_id, combined.currency_id',
-                [$startAfterUserId, $endUserId, $startAfterUserId, $endUserId]
-            );
-        } else {
-            $db->query('DELETE FROM xf_oc_balance');
-            $stmt = $db->query(
-                'INSERT INTO xf_oc_balance (user_id, currency_id, balance)'
-                . ' SELECT combined.user_id, combined.currency_id, SUM(combined.amount) FROM ('
-                . 'SELECT user_id, currency_id, balance AS amount FROM xf_oc_snapshot'
-                . ' UNION ALL SELECT user_id, currency_id, amount FROM xf_oc_transaction'
-                . ') AS combined INNER JOIN xf_user AS u ON u.user_id = combined.user_id'
-                . ' GROUP BY combined.user_id, combined.currency_id'
-            );
-        }
+        $where = $bounded ? ' WHERE user_id > ? AND user_id <= ?' : '';
+        $db->query(
+            'DELETE FROM xf_oc_balance' . $where,
+            $bounded ? [$startAfterUserId, $endUserId] : []
+        );
+        $stmt = $db->query(
+            'INSERT INTO xf_oc_balance (user_id, currency_id, balance)'
+            . ' SELECT combined.user_id, combined.currency_id, SUM(combined.amount) FROM ('
+            . 'SELECT user_id, currency_id, balance AS amount FROM xf_oc_snapshot' . $where
+            . ' UNION ALL SELECT user_id, currency_id, amount FROM xf_oc_transaction' . $where
+            . ') AS combined INNER JOIN xf_user AS u ON u.user_id = combined.user_id'
+            . ' GROUP BY combined.user_id, combined.currency_id',
+            $bounded ? [$startAfterUserId, $endUserId, $startAfterUserId, $endUserId] : []
+        );
         $rows = (int)$stmt->rowsAffected();
         $this->resyncPrimaryMirror($bounded ? $startAfterUserId : null, $bounded ? $endUserId : null);
         $this->cache->invalidate();
@@ -267,6 +252,20 @@ class LedgerWrite
             'event_id' => (int)($movement['event_id'] ?? 0),
             'note' => substr((string)($movement['note'] ?? ''), 0, 255),
             'log_date' => $now,
+        ];
+    }
+
+    /**
+     * One quantized leg as commit() reports it back through $applied.
+     *
+     * @return array{user_id: int, amount: float, content_id: mixed}
+     */
+    public static function buildAppliedLeg(int $userId, float $amount, mixed $contentId = null): array
+    {
+        return [
+            'user_id' => $userId,
+            'amount' => $amount,
+            'content_id' => $contentId,
         ];
     }
 

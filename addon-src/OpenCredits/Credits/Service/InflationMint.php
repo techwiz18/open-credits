@@ -113,17 +113,16 @@ class InflationMint
             }
         }
 
-        $movement['currency_id'] = $currencyId;
-        $movement['legs'] = [['user_id' => $userId, 'amount' => $amount]];
-        $movement['decimals'] = $decimals;
-        $applied = null;
-        $verdict = $this->ledgerWrite->commit($movement, $applied);
-        if ($verdict === 'ok' && $faucetDayStart > 0) {
-            // Track what LedgerWrite actually committed (its quantized leg).
-            $credited = (float)($applied[0]['amount'] ?? $amount);
-            $this->recordFaucet($userId, $currencyId, $faucetDayStart, $credited);
-        }
-        return $verdict;
+        $credited = null;
+        return $this->commitMovement(
+            $userId,
+            $currencyId,
+            $amount,
+            $decimals,
+            $movement,
+            $faucetDayStart,
+            $credited
+        );
     }
 
     /**
@@ -167,13 +166,39 @@ class InflationMint
             }
         }
 
+        return $this->commitMovement(
+            $userId,
+            $currencyId,
+            $amount,
+            $decimals,
+            $movement,
+            $faucetDayStart,
+            $credited
+        );
+    }
+
+    /**
+     * Commits the single-leg mint through LedgerWrite and, on success, records
+     * the committed (quantized) amount in the faucet ledger when this mint
+     * tracks one. $credited receives that amount on 'ok'.
+     *
+     * @param array<string, mixed> $movement
+     */
+    private function commitMovement(
+        int $userId,
+        int $currencyId,
+        float $amount,
+        int $decimals,
+        array $movement,
+        int $faucetDayStart,
+        ?float &$credited
+    ): string {
         $movement['currency_id'] = $currencyId;
         $movement['legs'] = [['user_id' => $userId, 'amount' => $amount]];
         $movement['decimals'] = $decimals;
         $applied = null;
         $verdict = $this->ledgerWrite->commit($movement, $applied);
         if ($verdict === 'ok') {
-            // Report and track what LedgerWrite actually committed (its quantized leg).
             $credited = (float)($applied[0]['amount'] ?? $amount);
             if ($faucetDayStart > 0) {
                 $this->recordFaucet($userId, $currencyId, $faucetDayStart, $credited);
