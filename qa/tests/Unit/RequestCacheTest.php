@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace OpenCredits\Credits\Tests\Unit;
 
 use OpenCredits\Credits\Service\ContentCharge;
+use OpenCredits\Credits\Service\LedgerWrite;
 use OpenCredits\Credits\Service\RequestCache;
 use PHPUnit\Framework\TestCase;
 
@@ -58,9 +59,14 @@ class RequestCacheTest extends TestCase
         };
         $charge = function () use (&$loads): ContentCharge {
             $loads['charge']++;
-            return new ContentCharge(null, static function (): void {
-            }, static function (): void {
-            });
+            return new ContentCharge(
+                null,
+                new LedgerWrite(null, static function (): int {
+                    return 1;
+                }, RequestCache::instance()),
+                static function (): void {
+                }
+            );
         };
 
         $first = [

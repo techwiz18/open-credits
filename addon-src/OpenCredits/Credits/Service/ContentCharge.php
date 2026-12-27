@@ -20,10 +20,10 @@ class ContentCharge
     /** @var mixed DB adapter */
     protected $db;
 
-    /** @var callable(int, int, float): void Applies one balance delta. */
-    protected $applyDelta;
+    /** @var LedgerWrite The one author of balances and ledger rows. */
+    protected $ledgerWrite;
 
-    /** @var callable(int, int, float, string, int): void Post-commit cache clear and event. */
+    /** @var callable(int, int, float, string, int): void Post-commit adjust event. */
     protected $postCommit;
 
     /**
@@ -37,13 +37,12 @@ class ContentCharge
 
     /**
      * @param mixed $db
-     * @param callable(int, int, float): void $applyDelta
      * @param callable(int, int, float, string, int): void $postCommit
      */
-    public function __construct($db, callable $applyDelta, callable $postCommit)
+    public function __construct($db, LedgerWrite $ledgerWrite, callable $postCommit)
     {
         $this->db = $db;
-        $this->applyDelta = $applyDelta;
+        $this->ledgerWrite = $ledgerWrite;
         $this->postCommit = $postCommit;
     }
 
@@ -112,7 +111,9 @@ class ContentCharge
     /**
      * Charges a member to unlock premium content and credits the author.
      * Idempotent per (content, payer, currency): a member never pays twice
-     * for the same content, even if its price changes. Never overdraws.
+     * for the same content, even if its price changes. Never overdraws. The
+     * charge row and the two ledger legs commit in one transaction through
+     * LedgerWrite.
      *
      * Returns 'ok', 'already_paid', 'self', 'no_funds', 'invalid' or
      * 'invalid_author' (the payer may not unlock, or the author may not
@@ -159,19 +160,6 @@ class ContentCharge
                     return 'invalid_author';
                 }
             }
-            $currency = $db->fetchRow(
-                'SELECT decimals, active FROM xf_oc_currency WHERE currency_id = ?',
-                $currencyId
-            );
-            if (!$currency || !(int)$currency['active']) {
-                $db->rollBack();
-                return 'invalid';
-            }
-            $amount = round($amount, (int)$currency['decimals']);
-            if ($amount <= 0) {
-                $db->rollBack();
-                return 'invalid';
-            }
             // One purchase per content item, regardless of the price paid.
             $existing = $db->fetchOne(
                 'SELECT charge_id FROM xf_oc_charge WHERE content_type = ? AND content_id = ?'
@@ -184,31 +172,31 @@ class ContentCharge
                 unset($this->paidMemo[self::memoKey($contentType, $contentId)]);
                 return 'already_paid';
             }
-            // Charges never overdraw, regardless of the currency's allow_negative.
-            $senderBalance = (float)$db->fetchOne(
-                'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
-                [$fromUserId, $currencyId]
-            );
-            if ($senderBalance < $amount) {
-                $db->rollBack();
-                return 'no_funds';
-            }
-            ($this->applyDelta)($fromUserId, $currencyId, -$amount);
-            ($this->applyDelta)($toUserId, $currencyId, $amount);
             $now = \XF::$time;
-            $note = 'Charge: ' . $type . ' #' . $contentId;
-            $db->insert('xf_oc_transaction', [
-                'user_id' => $fromUserId, 'currency_id' => $currencyId,
-                'amount' => -$amount, 'trigger' => Ledger::TRIGGER_CHARGE,
-                'content_type' => $type, 'content_id' => $contentId,
-                'note' => $note, 'log_date' => $now,
+            $verdict = $this->ledgerWrite->commit([
+                'currency_id' => $currencyId,
+                'trigger' => Ledger::TRIGGER_CHARGE,
+                'content_type' => $type,
+                'content_id' => $contentId,
+                'note' => 'Charge: ' . $type . ' #' . $contentId,
+                'log_date' => $now,
+                'overdraft' => 'never',
+                'legs' => [
+                    ['user_id' => $fromUserId, 'amount' => -$amount],
+                    ['user_id' => $toUserId, 'amount' => $amount],
+                ],
             ]);
-            $db->insert('xf_oc_transaction', [
-                'user_id' => $toUserId, 'currency_id' => $currencyId,
-                'amount' => $amount, 'trigger' => Ledger::TRIGGER_CHARGE,
-                'content_type' => $type, 'content_id' => $contentId,
-                'note' => $note, 'log_date' => $now,
-            ]);
+            if ($verdict !== 'ok') {
+                $db->rollBack();
+                if ($verdict === 'insufficient') {
+                    return 'no_funds';
+                }
+                if ($verdict === 'no_user') {
+                    return 'invalid_author';
+                }
+                // currency_inactive and zero both mean the price cannot be paid.
+                return 'invalid';
+            }
             $db->insert('xf_oc_charge', [
                 'content_type' => $type,
                 'content_id' => $contentId,
