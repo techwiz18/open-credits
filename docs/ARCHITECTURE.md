@@ -14,7 +14,7 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Listener.php` | All code-event listener callbacks (no business logic) |
 | `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `LedgerWrite`, `InflationMint`, `DemurrageRunner`, `BackfillRunner` and `HistoryPrune` modules and keeps the public API integrators call |
 | `Service/LedgerWrite.php` | **The one author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; callers own the transaction and the post-commit event, and every commit drops the request cache |
-| `Service/InflationMint.php` | **The shared member-mint module**: owns inflation settings and applicability, the locked balance and daily-faucet allowance reads, the clamp verdict, the `LedgerWrite` commit, and the faucet row recorded inside the caller's transaction only after a successful commit. Redeem uses its all-or-nothing mode; callers own the transaction, code/user locks and post-commit event |
+| `Service/InflationMint.php` | **The shared member-mint module**: owns inflation settings and applicability, the locked balance and daily-faucet allowance reads, the clamp verdict, the `LedgerWrite` commit, and the faucet row recorded inside the caller's transaction only after a successful commit. Redeem uses its all-or-nothing mode; member-facing adjustments use its partial-credit mode and track the faucet ledger whenever inflation is enabled (trusted adjustments bypass inflation). Callers own the transaction, user/code locks and post-commit event |
 | `Service/RequestCache.php` | **The one request-scoped memo**: balance rows, active event rows, the primary currency id, the charge price/unlock-count state and the per-request `ContentCharge` instance. Writes call `invalidate()`; tests call `reset()` |
 | `Service/Ledger.php` | Ledger vocabulary: the one trigger-label map (`label()`, award-only `eventTriggers()`), trigger constants, and stored markers (`NOTE_BACKFILL`, `NOTE_REACTION_PREFIX`) shared by history, alerts, and the prune guard |
 | `Service/AccountStanding.php` | **The one account-standing rule**: four verdicts (earn, receive, send, unlock) over one state table, pure so every money path reads the same decision |
@@ -158,14 +158,19 @@ change fires the `oc_credits_adjust` code event with
   `awardByTrigger`, redemptions) to the headroom / remaining allowance; the
   headroom is floored to the currency's smallest unit so legacy sub-unit
   balances cannot round their way over the cap. The faucet is tracked in
-  `xf_oc_faucet`, never derived from event rows. Redeems go through the shared
-  `InflationMint` module and reject with `capped` (code left unused) when they
-  would breach the cap or exhaust the faucet; its faucet row commits only with
-  a successful mint and only when the faucet is on.
-  Transfers and charges are supply-neutral and never clamped. The public
-  `adjust()` is privileged and bypasses both; member-facing callers pass
-  `$respectInflation = true`. A daily award clamped to zero by an exhausted faucet writes a marker
-  in `xf_oc_daily_claim`, so the per-request visitor path short-circuits; cap-bound clamps leave no marker since headroom can free later the same day.
+  `xf_oc_faucet`, never derived from event rows. Member mints go through the
+  shared `InflationMint` module and `LedgerWrite`. Redeems are all-or-nothing:
+  a capped code stays unused and returns `capped`; their faucet row commits
+  only with a successful mint and only when the faucet is on. Member-facing
+  `adjust()` callers pass `$respectInflation = true` and take partial credit
+  from the clamp, reporting the actual credited amount; adjustments track the
+  faucet row whenever inflation is enabled even if the faucet is currently off,
+  so switching it on mid-day still sees the morning's earnings. Transfers and
+  charges are supply-neutral and never clamped. The public `adjust()` is
+  privileged and bypasses inflation by default. A daily award clamped to zero
+  by an exhausted faucet writes a marker in `xf_oc_daily_claim`, so the
+  per-request visitor path short-circuits; cap-bound clamps leave no marker
+  since headroom can free later the same day.
   Demurrage burns `rate%` of positive primary balances once per `days`,
   rounds to the currency, floors at zero, skips (and purges the cached rows
   of) deleted members, and runs from a resumable pass owned by
@@ -272,9 +277,11 @@ change fires the `oc_credits_adjust` code event with
 ## Conventions for new work
 
 * Never write balances or insert ledger rows outside `Service/LedgerWrite.php`
-  (callers reach it through `Transact::ledgerWrite()`; `Transact` still holds
-  its legacy `applyBalanceDelta` until the last caller moves). `DemurrageRunner`,
-  `BackfillRunner` and `ContentCharge` mutate balances only through the module.
+  (callers reach it through `Transact::ledgerWrite()`). `Transact::adjust()`,
+  `DemurrageRunner`, `BackfillRunner` and `ContentCharge` mutate balances only
+  through the module. `Transact` still carries the now-unused legacy
+  `applyBalanceDelta` / `allowsResultingBalance` / `trackFaucetMint` helpers
+  until the follow-up cleanup removes them.
 * Test stubs derive canned service results from the owner's factory (a stub
   subclass may call the protected `result()`), never hand-copy the keys, so a
   new result field flows through one definition.

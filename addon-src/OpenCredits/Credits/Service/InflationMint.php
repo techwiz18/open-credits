@@ -10,8 +10,9 @@ namespace OpenCredits\Credits\Service;
  * the member/code locks and the post-commit event.
  *
  * Redeem uses the all-or-nothing mode: a capped code stays unused instead of
- * half-consumed. The partial-credit clamp and always-track faucet ledger for
- * member-facing adjustments extend this same module.
+ * half-consumed. Member-facing adjustments use the partial-credit mode and
+ * track the faucet ledger whenever inflation is enabled, so switching the
+ * faucet on mid-day still sees the morning's earnings.
  */
 class InflationMint
 {
@@ -126,14 +127,71 @@ class InflationMint
     }
 
     /**
+     * Partial-credit member mint for adjustments: the clamp trims the request
+     * to cap/faucet headroom and reports the actual credit. Member-facing
+     * adjustments set $respectInflation; trusted calls bypass inflation and
+     * only carry the currency's overdraft policy through to LedgerWrite.
+     * When inflation is enabled the faucet row is tracked even if the faucet
+     * is currently off, so switching it on mid-day still sees morning
+     * earnings. A clamp to zero commits nothing and returns 'zero'.
+     *
+     * $movement carries trigger, content_type, content_id, note, overdraft,
+     * event_id and log_date; currency_id and the member leg are filled here.
+     */
+    public function commitPartial(
+        int $userId,
+        int $currencyId,
+        float $amount,
+        int $decimals,
+        array $movement,
+        bool $respectInflation,
+        ?float &$credited = null
+    ): string {
+        $credited = null;
+        $faucetDayStart = 0;
+        if ($respectInflation && $amount > 0 && $this->applies($currencyId)) {
+            $settings = $this->settings();
+            if ($settings['enabled']) {
+                [$balance, $earnedToday, $faucetDayStart] = $this->allowance($userId, $currencyId, $settings, true);
+                $amount = InflationClamp::credited(
+                    $amount,
+                    $balance,
+                    $earnedToday,
+                    $settings['cap'],
+                    $settings['faucet'],
+                    $decimals
+                );
+                if ($amount <= 0.0) {
+                    return 'zero';
+                }
+            }
+        }
+
+        $movement['currency_id'] = $currencyId;
+        $movement['legs'] = [['user_id' => $userId, 'amount' => $amount]];
+        $movement['decimals'] = $decimals;
+        $applied = null;
+        $verdict = $this->ledgerWrite->commit($movement, $applied);
+        if ($verdict === 'ok') {
+            // Report and track what LedgerWrite actually committed (its quantized leg).
+            $credited = (float)($applied[0]['amount'] ?? $amount);
+            if ($faucetDayStart > 0) {
+                $this->recordFaucet($userId, $currencyId, $faucetDayStart, $credited);
+            }
+        }
+        return $verdict;
+    }
+
+    /**
      * Locks and reads the member's balance and, when the faucet is on, the
      * day's already-credited amount. Returns [balance, earnedToday,
-     * faucetDayStart]; faucetDayStart is 0 when the faucet is off.
+     * faucetDayStart]; faucetDayStart is resolved whenever the faucet is on
+     * or $alwaysTrack is true (adjustments track even with the faucet off).
      *
      * @param array<string, mixed> $settings
      * @return array{0: float, 1: float, 2: int}
      */
-    protected function allowance(int $userId, int $currencyId, array $settings): array
+    protected function allowance(int $userId, int $currencyId, array $settings, bool $alwaysTrack = false): array
     {
         $db = $this->db;
         $balance = (float)$db->fetchOne(
@@ -142,8 +200,10 @@ class InflationMint
         );
         $earnedToday = 0.0;
         $faucetDayStart = 0;
-        if ($settings['faucet'] > 0) {
+        if ($settings['faucet'] > 0 || $alwaysTrack) {
             $faucetDayStart = (int)call_user_func($this->dayStart);
+        }
+        if ($settings['faucet'] > 0) {
             $earnedToday = (float)$db->fetchOne(
                 'SELECT COALESCE(amount, 0) FROM xf_oc_faucet'
                 . ' WHERE user_id = ? AND currency_id = ? AND day_start = ? FOR UPDATE',

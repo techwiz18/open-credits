@@ -147,6 +147,168 @@ class InflationMintTest extends TestCase
         $this->assertCount(1, $disabledLedger->commits);
     }
 
+    public function testPartialCreditTrimsToCapAndTracksFaucetEvenWhenFaucetOff(): void
+    {
+        [$mint, $db, $ledger] = $this->makeMint(['ocInflationBalanceCap' => 10]);
+        $db->results['xf_oc_balance'] = 7.0;
+        $credited = null;
+
+        $verdict = $mint->commitPartial(7, 1, 5.0, 2, [
+            'trigger' => 'custom_bonus',
+            'content_type' => 'post',
+            'content_id' => 4,
+            'note' => 'test note',
+            'overdraft' => 'currency',
+        ], true, $credited);
+
+        $this->assertSame('ok', $verdict);
+        $this->assertSame(3.0, $credited);
+        $this->assertSame([
+            'trigger' => 'custom_bonus',
+            'content_type' => 'post',
+            'content_id' => 4,
+            'note' => 'test note',
+            'overdraft' => 'currency',
+            'currency_id' => 1,
+            'legs' => [['user_id' => 7, 'amount' => 3.0]],
+            'decimals' => 2,
+        ], $ledger->commits[0]);
+        $this->assertCount(1, $db->reads, 'Faucet off reads only the locked balance');
+        $this->assertCount(1, $db->writes);
+        $this->assertStringContainsString('xf_oc_faucet', $db->writes[0][0]);
+        $this->assertSame([7, 1, 86400, 3.0], $db->writes[0][1]);
+    }
+
+    public function testPartialCreditClampToZeroLeavesNoRowsAndClearsCredited(): void
+    {
+        [$mint, $db, $ledger] = $this->makeMint(['ocInflationBalanceCap' => 10]);
+        $db->results['xf_oc_balance'] = 10.0;
+        $credited = 99.0;
+
+        $verdict = $mint->commitPartial(7, 1, 5.0, 2, ['trigger' => 'custom_bonus'], true, $credited);
+
+        $this->assertSame('zero', $verdict);
+        $this->assertNull($credited);
+        $this->assertSame([], $ledger->commits);
+        $this->assertSame([], $db->writes);
+    }
+
+    public function testPartialCreditFaucetOnClampsAndRecordsCommittedAmount(): void
+    {
+        [$mint, $db, $ledger] = $this->makeMint(['ocInflationFaucetDaily' => 4]);
+        $db->results['xf_oc_balance'] = 0.0;
+        $db->results['xf_oc_faucet'] = 1.0;
+        $credited = null;
+
+        $verdict = $mint->commitPartial(7, 1, 5.0, 2, ['trigger' => 'custom_bonus'], true, $credited);
+
+        $this->assertSame('ok', $verdict);
+        $this->assertSame(3.0, $credited);
+        $this->assertSame([['user_id' => 7, 'amount' => 3.0]], $ledger->commits[0]['legs']);
+        $this->assertCount(2, $db->reads, 'Balance and today\'s faucet row are locked');
+        $this->assertSame([7, 1, 86400, 3.0], $db->writes[0][1]);
+    }
+
+    public function testTrustedPartialAdjustmentBypassesInflationAndKeepsOverdraftPolicy(): void
+    {
+        [$mint, $db, $ledger] = $this->makeMint([
+            'ocInflationBalanceCap' => 1,
+            'ocInflationFaucetDaily' => 1,
+        ]);
+        $credited = null;
+
+        $verdict = $mint->commitPartial(7, 1, 5.0, 2, [
+            'trigger' => 'admin_adjust',
+            'overdraft' => 'currency',
+        ], false, $credited);
+
+        $this->assertSame('ok', $verdict);
+        $this->assertSame(5.0, $credited);
+        $this->assertSame([], $db->reads);
+        $this->assertSame([], $db->writes);
+        $this->assertSame('currency', $ledger->commits[0]['overdraft']);
+        $this->assertSame([['user_id' => 7, 'amount' => 5.0]], $ledger->commits[0]['legs']);
+    }
+
+    public function testNegativePartialAdjustmentSkipsInflationAndHasNoFaucetRow(): void
+    {
+        [$mint, $db, $ledger] = $this->makeMint([
+            'ocInflationBalanceCap' => 1,
+            'ocInflationFaucetDaily' => 4,
+        ]);
+        $credited = null;
+
+        $verdict = $mint->commitPartial(7, 1, -5.0, 2, [
+            'trigger' => 'admin_adjust',
+            'overdraft' => 'currency',
+        ], true, $credited);
+
+        $this->assertSame('ok', $verdict);
+        $this->assertSame(-5.0, $credited);
+        $this->assertSame([], $db->reads);
+        $this->assertSame([], $db->writes);
+        $this->assertSame('currency', $ledger->commits[0]['overdraft']);
+        $this->assertSame([['user_id' => 7, 'amount' => -5.0]], $ledger->commits[0]['legs']);
+    }
+
+    public function testFailedPartialCommitLeavesCreditedNullAndRecordsNoFaucet(): void
+    {
+        [$mint, $db, $ledger] = $this->makeMint(['ocInflationFaucetDaily' => 4]);
+        $db->results['xf_oc_balance'] = 0.0;
+        $db->results['xf_oc_faucet'] = 0.0;
+        $ledger->verdict = 'insufficient';
+        $credited = null;
+
+        $verdict = $mint->commitPartial(7, 1, 3.0, 2, ['trigger' => 'custom_bonus'], true, $credited);
+
+        $this->assertSame('insufficient', $verdict);
+        $this->assertNull($credited);
+        $this->assertCount(1, $ledger->commits);
+        $this->assertSame([], $db->writes);
+    }
+
+    public function testDisabledOrNonPrimaryPartialBypassesInflationAndFaucet(): void
+    {
+        [$secondary, $secondaryDb, $secondaryLedger] = $this->makeMint(
+            ['ocInflationBalanceCap' => 1, 'ocInflationFaucetDaily' => 1],
+            1
+        );
+        $credited = null;
+        $this->assertSame('ok', $secondary->commitPartial(
+            7,
+            2,
+            5.0,
+            2,
+            ['trigger' => 'custom_bonus'],
+            true,
+            $credited
+        ));
+        $this->assertSame(5.0, $credited);
+        $this->assertSame([], $secondaryDb->reads);
+        $this->assertSame([], $secondaryDb->writes);
+        $this->assertSame(2, $secondaryLedger->commits[0]['currency_id']);
+
+        [$disabled, $disabledDb, $disabledLedger] = $this->makeMint([
+            'ocInflationEnabled' => false,
+            'ocInflationBalanceCap' => 1,
+            'ocInflationFaucetDaily' => 1,
+        ]);
+        $credited = null;
+        $this->assertSame('ok', $disabled->commitPartial(
+            7,
+            1,
+            5.0,
+            2,
+            ['trigger' => 'custom_bonus'],
+            true,
+            $credited
+        ));
+        $this->assertSame(5.0, $credited);
+        $this->assertSame([], $disabledDb->reads);
+        $this->assertSame([], $disabledDb->writes);
+        $this->assertCount(1, $disabledLedger->commits);
+    }
+
     public function testSettingsAndApplicabilityComeFromOneModule(): void
     {
         [$mint] = $this->makeMint([
