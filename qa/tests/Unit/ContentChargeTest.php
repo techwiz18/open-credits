@@ -261,6 +261,40 @@ class ContentChargeTest extends TestCase
         $this->assertSame([], $events);
     }
 
+    public function testInactiveCurrencyIsRefusedBeforeAlreadyPaid(): void
+    {
+        $db = new PurchaseDbStub(
+            PurchaseDbStub::validUsers(),
+            9,
+            ['decimals' => 2, 'active' => 0]
+        );
+        $ledger = new LedgerWriteSpy($db, 'ok');
+        $charge = new ContentCharge($db, $ledger, static function (): void {
+        });
+
+        $this->assertSame('invalid', $charge->purchase(1, 2, 3, 5.0, 'post', 10));
+        $this->assertSame([], $ledger->movements);
+        $this->assertTrue($db->rolledBack);
+        $this->assertFalse($db->committed);
+    }
+
+    public function testZeroAfterRoundingIsRefusedBeforeAlreadyPaid(): void
+    {
+        $db = new PurchaseDbStub(
+            PurchaseDbStub::validUsers(),
+            9,
+            ['decimals' => 0, 'active' => 1]
+        );
+        $ledger = new LedgerWriteSpy($db, 'ok');
+        $charge = new ContentCharge($db, $ledger, static function (): void {
+        });
+
+        $this->assertSame('invalid', $charge->purchase(1, 2, 3, 0.4, 'post', 10));
+        $this->assertSame([], $ledger->movements);
+        $this->assertTrue($db->rolledBack);
+        $this->assertFalse($db->committed);
+    }
+
     public function testBlockedStandingReturnsInvalidAuthorWithoutLedgerWrite(): void
     {
         $db = new PurchaseDbStub([
@@ -303,15 +337,19 @@ final class PurchaseDbStub
     public array $lockedRows;
     /** @var mixed */
     public $existing;
+    /** @var array<string, mixed>|null */
+    public $currency;
 
     /**
      * @param array<int, array<string, mixed>> $lockedRows
      * @param mixed $existing
+     * @param array<string, mixed>|null $currency
      */
-    public function __construct(array $lockedRows, $existing = null)
+    public function __construct(array $lockedRows, $existing = null, ?array $currency = null)
     {
         $this->lockedRows = $lockedRows;
         $this->existing = $existing;
+        $this->currency = $currency ?? ['decimals' => 2, 'active' => 1];
     }
 
     /** @return array<int, array<string, mixed>> */
@@ -350,9 +388,10 @@ final class PurchaseDbStub
         return $this->existing;
     }
 
-    public function fetchRow($sql, $params = []): void
+    /** @return mixed */
+    public function fetchRow($sql, $params = [])
     {
-        throw new \LogicException('ContentCharge must let LedgerWrite read currency and balance rows.');
+        return $this->currency;
     }
 
     /** @param array<string, mixed> $data */

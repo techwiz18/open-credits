@@ -160,6 +160,20 @@ class ContentCharge
                     return 'invalid_author';
                 }
             }
+            // Currency validity is checked before idempotency so a purchase
+            // already on file cannot bypass the inactive-price refusal.
+            $currency = $db->fetchRow(
+                'SELECT decimals, active FROM xf_oc_currency WHERE currency_id = ?',
+                $currencyId
+            );
+            if (!$currency || !(int)$currency['active']) {
+                $db->rollBack();
+                return 'invalid';
+            }
+            if (round($amount, (int)$currency['decimals']) <= 0) {
+                $db->rollBack();
+                return 'invalid';
+            }
             // One purchase per content item, regardless of the price paid.
             $existing = $db->fetchOne(
                 'SELECT charge_id FROM xf_oc_charge WHERE content_type = ? AND content_id = ?'
