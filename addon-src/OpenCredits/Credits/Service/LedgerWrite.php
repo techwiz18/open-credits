@@ -3,7 +3,8 @@
 namespace OpenCredits\Credits\Service;
 
 /**
- * The one author of balance changes and ledger rows.
+ * The one runtime author of balance changes, the primary-currency mirror and
+ * ledger rows; only one-time Setup migrations sit outside it.
  *
  * A movement describes what moves: a currency, a trigger, a note, and one or
  * more legs (member + signed amount). commit() owns the how: user-row lock
@@ -53,10 +54,15 @@ class LedgerWrite
      * Returns 'ok' when written, or 'zero' (nothing to move), 'no_user' (a
      * leg's member is missing), 'currency_inactive' (unknown or inactive
      * currency) or 'insufficient' (the movement would breach the floor).
-     * Nothing is written on any verdict but 'ok'.
+     * Nothing is written on any verdict but 'ok'. On 'ok', $applied receives
+     * the quantized legs actually written, so callers can fire events with
+     * the committed amounts.
+     *
+     * @param array<int, array{user_id: int, amount: float, content_id: mixed}>|null $applied
      */
-    public function commit(array $movement): string
+    public function commit(array $movement, ?array &$applied = null): string
     {
+        $applied = null;
         $legs = isset($movement['legs']) && is_array($movement['legs']) ? $movement['legs'] : [];
         if (!$legs) {
             return 'zero';
@@ -116,11 +122,7 @@ class LedgerWrite
                 return 'zero';
             }
             $userId = (int)$leg['user_id'];
-            $rows[] = [
-                'user_id' => $userId,
-                'amount' => $amount,
-                'content_id' => $leg['content_id'] ?? null,
-            ];
+            $rows[] = self::buildAppliedLeg($userId, $amount, $leg['content_id'] ?? null);
             // The floor applies to the member's net delta, not to each leg:
             // a movement may debit and credit the same member.
             $net[$userId] = ($net[$userId] ?? 0.0) + $amount;
@@ -169,6 +171,7 @@ class LedgerWrite
         // a failed commit but before rollback could memoise uncommitted rows.
         // Move to a post-commit hook if such a caller appears.
         $this->cache->invalidate();
+        $applied = $rows;
         return 'ok';
     }
 
@@ -184,6 +187,37 @@ class LedgerWrite
             [$userId, $currencyId]
         );
         $this->cache->invalidate();
+    }
+
+    /**
+     * Recomputes cached balances for one user-id range (or every member when
+     * $endUserId is null) from snapshots plus the transaction log, then
+     * resyncs the primary-currency mirror. Must run inside the caller's
+     * transaction; the caller owns the user-row locks. Returns the number of
+     * balance rows rebuilt.
+     */
+    public function rebuildBalances(?int $startAfterUserId = null, ?int $endUserId = null): int
+    {
+        $db = $this->db;
+        $bounded = $startAfterUserId !== null && $endUserId !== null;
+        $where = $bounded ? ' WHERE user_id > ? AND user_id <= ?' : '';
+        $db->query(
+            'DELETE FROM xf_oc_balance' . $where,
+            $bounded ? [$startAfterUserId, $endUserId] : []
+        );
+        $stmt = $db->query(
+            'INSERT INTO xf_oc_balance (user_id, currency_id, balance)'
+            . ' SELECT combined.user_id, combined.currency_id, SUM(combined.amount) FROM ('
+            . 'SELECT user_id, currency_id, balance AS amount FROM xf_oc_snapshot' . $where
+            . ' UNION ALL SELECT user_id, currency_id, amount FROM xf_oc_transaction' . $where
+            . ') AS combined INNER JOIN xf_user AS u ON u.user_id = combined.user_id'
+            . ' GROUP BY combined.user_id, combined.currency_id',
+            $bounded ? [$startAfterUserId, $endUserId, $startAfterUserId, $endUserId] : []
+        );
+        $rows = (int)$stmt->rowsAffected();
+        $this->resyncPrimaryMirror($bounded ? $startAfterUserId : null, $bounded ? $endUserId : null);
+        $this->cache->invalidate();
+        return $rows;
     }
 
     /**
@@ -222,6 +256,20 @@ class LedgerWrite
     }
 
     /**
+     * One quantized leg as commit() reports it back through $applied.
+     *
+     * @return array{user_id: int, amount: float, content_id: mixed}
+     */
+    public static function buildAppliedLeg(int $userId, float $amount, mixed $contentId = null): array
+    {
+        return [
+            'user_id' => $userId,
+            'amount' => $amount,
+            'content_id' => $contentId,
+        ];
+    }
+
+    /**
      * Updates the cached balance row and, for the primary currency, the
      * legacy xf_user.oc_credits column. Must run inside a transaction.
      */
@@ -238,5 +286,23 @@ class LedgerWrite
                 [$amount, $userId]
             );
         }
+    }
+
+    /**
+     * Resyncs the primary-currency mirror from the rebuilt balance rows.
+     * Must run inside a transaction.
+     */
+    protected function resyncPrimaryMirror(?int $startAfterUserId, ?int $endUserId): void
+    {
+        $primaryId = (int)call_user_func($this->primaryCurrencyId);
+        $sql = 'UPDATE xf_user u LEFT JOIN xf_oc_balance b ON b.user_id = u.user_id AND b.currency_id = ?'
+            . ' SET u.oc_credits = COALESCE(b.balance, 0)';
+        $params = [$primaryId];
+        if ($startAfterUserId !== null && $endUserId !== null) {
+            $sql .= ' WHERE u.user_id > ? AND u.user_id <= ?';
+            $params[] = $startAfterUserId;
+            $params[] = $endUserId;
+        }
+        $this->db->query($sql, $params);
     }
 }

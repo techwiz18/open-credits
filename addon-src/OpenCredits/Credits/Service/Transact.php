@@ -5,9 +5,9 @@ namespace OpenCredits\Credits\Service;
 use XF\Service\AbstractService;
 
 /**
- * Single entry point for ALL balance changes.
- * Uses row lock + DB transaction, writes xf_oc_transaction log and
- * maintains xf_oc_balance; xf_user.oc_credits mirrors the primary currency.
+ * Façade for every money path. Balance changes, the xf_user.oc_credits mirror
+ * and xf_oc_transaction rows are authored only by Service/LedgerWrite.php;
+ * member mints also pass through Service/InflationMint.php.
  */
 class Transact extends AbstractService
 {
@@ -308,9 +308,9 @@ class Transact extends AbstractService
 
     /**
      * Current balance for a user/currency, read directly (missing row = 0).
-     * Integrators: check this before charging (adjust() itself never
-     * overdraw-blocks — privileged code only). Note the check holds no lock,
-     * so re-verify after any concurrent writes if exactness matters.
+     * Integrators: check this before charging if you need a pre-write
+     * balance; adjust() still enforces the currency's allow_negative policy.
+     * Note the check holds no lock, so re-verify after concurrent writes.
      */
     public function getBalance(int $userId, int $currencyId): float
     {
@@ -328,6 +328,8 @@ class Transact extends AbstractService
      * earning paths: it clamps the credit to the primary currency's balance
      * cap and daily faucet. Admin/integrator calls leave it false (trusted).
      * $credited receives the amount actually credited (after clamping).
+     * Both the mint clamp/faucet row and the ledger write go through
+     * InflationMint and LedgerWrite under the currency's overdraft policy.
      */
     public function adjust(int $userId, int $currencyId, float $amount, string $trigger, int $contentId = 0, string $note = '', string $contentType = '', bool $respectInflation = false, &$credited = null): bool
     {
@@ -349,149 +351,48 @@ class Transact extends AbstractService
             // Inactive currencies fail closed: awards skip them upstream and
             // direct writes are refused here.
             $currency = $db->fetchRow(
-                'SELECT decimals, active, allow_negative FROM xf_oc_currency WHERE currency_id = ?',
+                'SELECT decimals, active FROM xf_oc_currency WHERE currency_id = ?',
                 $currencyId
             );
             if (!$currency || !(int)$currency['active']) {
                 $db->rollBack();
                 return false;
             }
-            $amount = round($amount, (int)$currency['decimals']);
+            $decimals = (int)$currency['decimals'];
+            $amount = round($amount, $decimals);
             if ($amount == 0.0) {
                 $db->rollBack();
                 return false;
             }
-            $faucetDayStart = 0;
-            if ($respectInflation && $amount > 0 && $this->inflationApplies($currencyId)) {
-                $settings = $this->inflationSettings();
-                if ($settings['enabled']) {
-                    $balance = (float)$db->fetchOne(
-                        'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
-                        [$userId, $currencyId]
-                    );
-                    // The faucet ledger counts exactly what member mints
-                    // credited today — never event rows, so duplicating,
-                    // disabling, or deleting an event mid-day cannot move
-                    // the allowance, and custom integrator triggers count
-                    // the same as built-in ones. Tracked whenever inflation
-                    // is enabled so switching the faucet on mid-day still
-                    // sees this morning's earnings.
-                    $faucetDayStart = self::dayStart();
-                    $earnedToday = 0.0;
-                    if ($settings['faucet'] > 0) {
-                        $earnedToday = (float)$db->fetchOne(
-                            'SELECT COALESCE(amount, 0) FROM xf_oc_faucet'
-                            . ' WHERE user_id = ? AND currency_id = ? AND day_start = ? FOR UPDATE',
-                            [$userId, $currencyId, $faucetDayStart]
-                        );
-                    }
-                    $amount = InflationClamp::credited(
-                        $amount,
-                        $balance,
-                        $earnedToday,
-                        $settings['cap'],
-                        $settings['faucet'],
-                        (int)$currency['decimals']
-                    );
-                    if ($amount <= 0.0) {
-                        $db->rollBack();
-                        return false;
-                    }
-                }
-            }
-            if (!$this->allowsResultingBalance($userId, $currencyId, $amount, (int)$currency['allow_negative'])) {
+            $creditedAmount = null;
+            $verdict = $this->inflationMint()->commitPartial(
+                $userId,
+                $currencyId,
+                $amount,
+                $decimals,
+                [
+                    'trigger' => $trigger,
+                    'content_type' => $contentType,
+                    'content_id' => $contentId,
+                    'note' => $note,
+                    'overdraft' => 'currency',
+                ],
+                $respectInflation,
+                $creditedAmount
+            );
+            if ($verdict !== 'ok') {
                 $db->rollBack();
                 return false;
             }
-            $this->applyBalanceDelta($userId, $currencyId, $amount);
-            $db->insert('xf_oc_transaction', [
-                'user_id' => $userId,
-                'currency_id' => $currencyId,
-                'amount' => $amount,
-                'trigger' => substr($trigger, 0, 50),
-                'content_type' => substr($contentType, 0, 25),
-                'content_id' => $contentId,
-                'note' => substr($note, 0, 255),
-                'log_date' => \XF::$time,
-            ]);
-            if ($faucetDayStart > 0) {
-                $this->trackFaucetMint($userId, $currencyId, $faucetDayStart, $amount);
-            }
             $db->commit();
-            $credited = $amount;
+            $credited = $creditedAmount;
             $this->requestCache()->invalidate();
-            $this->fireAdjustEvent([$userId, $currencyId, $amount, $trigger, $contentId]);
+            $this->fireAdjustEvent([$userId, $currencyId, $creditedAmount, $trigger, $contentId]);
             return true;
         } catch (\Throwable $e) {
             $db->rollBack();
             throw $e;
         }
-    }
-
-    /**
-     * Whether applying $delta keeps the balance legal for the currency.
-     * Currencies with allow_negative off floor at zero. Must run inside a
-     * transaction holding the user's locks. Pass $allowNegative when the
-     * caller already fetched the currency row to save a query.
-     */
-    protected function allowsResultingBalance(int $userId, int $currencyId, float $delta, ?int $allowNegative = null): bool
-    {
-        $db = $this->db();
-        if ($allowNegative === null) {
-            $currency = $db->fetchRow(
-                'SELECT allow_negative FROM xf_oc_currency WHERE currency_id = ?',
-                $currencyId
-            );
-            if (!$currency) {
-                return false;
-            }
-            $allowNegative = (int)$currency['allow_negative'];
-        }
-        if ($allowNegative || $delta >= 0) {
-            // Positive deltas are always allowed: if a currency was switched
-            // from allow_negative to the floor-at-zero rule, members with a
-            // legacy negative balance can still earn their way back out.
-            return true;
-        }
-        $balance = (float)$db->fetchOne(
-            'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
-            [$userId, $currencyId]
-        );
-        return ($balance + $delta) >= 0;
-    }
-
-    /**
-     * Updates the cached balance row and, for the primary currency,
-     * the legacy xf_user.oc_credits column. Must run inside a transaction.
-     */
-    protected function applyBalanceDelta(int $userId, int $currencyId, float $amount): void
-    {
-        $db = $this->db();
-        $db->query(
-            'INSERT INTO xf_oc_balance (user_id, currency_id, balance) VALUES (?, ?, ?)'
-            . ' ON DUPLICATE KEY UPDATE balance = balance + VALUES(balance)',
-            [$userId, $currencyId, $amount]
-        );
-        if ($currencyId === $this->primaryCurrencyId()) {
-            $db->query(
-                'UPDATE xf_user SET oc_credits = oc_credits + ? WHERE user_id = ?',
-                [$amount, $userId]
-            );
-        }
-    }
-
-    /**
-     * Records a member mint in the daily faucet ledger. Must run inside the
-     * caller's transaction so the row commits with the award. Shared by
-     * adjust() and redeem() so every mint counts toward the one allowance.
-     */
-    protected function trackFaucetMint(int $userId, int $currencyId, int $dayStart, float $amount): void
-    {
-        $this->db()->query(
-            'INSERT INTO xf_oc_faucet (user_id, currency_id, day_start, amount) VALUES (?, ?, ?, ?)'
-            . ' ON DUPLICATE KEY UPDATE amount = amount + VALUES(amount)',
-            [$userId, $currencyId, $dayStart, $amount]
-        );
     }
 
     public function transfer(int $fromUserId, int $toUserId, float $amount, int $currencyId = 1): bool
@@ -526,45 +427,24 @@ class Transact extends AbstractService
                     return false;
                 }
             }
-            // Quantize to the currency's smallest unit (see adjust()).
-            $currency = $db->fetchRow(
-                'SELECT decimals, active, allow_negative FROM xf_oc_currency WHERE currency_id = ?',
-                $currencyId
-            );
-            if (!$currency || !(int)$currency['active']) {
+            $applied = null;
+            $verdict = $this->ledgerWrite()->commit([
+                'currency_id' => $currencyId,
+                'trigger' => Ledger::TRIGGER_TRANSFER,
+                'overdraft' => 'never',
+                'legs' => [
+                    ['user_id' => $fromUserId, 'amount' => -$amount, 'content_id' => $toUserId],
+                    ['user_id' => $toUserId, 'amount' => $amount, 'content_id' => $fromUserId],
+                ],
+            ], $applied);
+            if ($verdict !== 'ok') {
                 $db->rollBack();
                 return false;
             }
-            $amount = round($amount, (int)$currency['decimals']);
-            if ($amount <= 0) {
-                $db->rollBack();
-                return false;
-            }
-            // Transfers never overdraw: the sender must cover the amount.
-            // (Admin adjustments via adjust() stay unrestricted by design.)
-            $senderBalance = (float)$db->fetchOne(
-                'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
-                [$fromUserId, $currencyId]
-            );
-            if ($senderBalance < $amount) {
-                $db->rollBack();
-                return false;
-            }
-            $this->applyBalanceDelta($fromUserId, $currencyId, -$amount);
-            $this->applyBalanceDelta($toUserId, $currencyId, $amount);
-            $now = \XF::$time;
-            $db->insert('xf_oc_transaction', [
-                'user_id' => $fromUserId, 'currency_id' => $currencyId,
-                'amount' => -$amount, 'trigger' => Ledger::TRIGGER_TRANSFER,
-                'content_id' => $toUserId, 'note' => '', 'log_date' => $now,
-            ]);
-            $db->insert('xf_oc_transaction', [
-                'user_id' => $toUserId, 'currency_id' => $currencyId,
-                'amount' => $amount, 'trigger' => Ledger::TRIGGER_TRANSFER,
-                'content_id' => $fromUserId, 'note' => '', 'log_date' => $now,
-            ]);
+            // LedgerWrite quantized the legs; post-commit hooks and the alert
+            // report what actually moved.
+            $amount = (float)$applied[1]['amount'];
             $db->commit();
-            $this->requestCache()->invalidate();
             $this->fireAdjustEvent([$fromUserId, $currencyId, -$amount, Ledger::TRIGGER_TRANSFER, $toUserId]);
             $this->fireAdjustEvent([$toUserId, $currencyId, $amount, Ledger::TRIGGER_TRANSFER, $fromUserId]);
             $sender = $this->app->em()->find('XF:User', $fromUserId);
@@ -600,11 +480,8 @@ class Transact extends AbstractService
         return $this->requestCache()->contentCharge(function (): ContentCharge {
             return new ContentCharge(
                 $this->db(),
-                function (int $userId, int $currencyId, float $amount): void {
-                    $this->applyBalanceDelta($userId, $currencyId, $amount);
-                },
+                $this->ledgerWrite(),
                 function (int $userId, int $currencyId, float $amount, string $contentType, int $contentId): void {
-                    $this->requestCache()->invalidate();
                     $this->fireAdjustEvent([$userId, $currencyId, $amount, Ledger::TRIGGER_CHARGE, $contentId]);
                 }
             );
@@ -752,60 +629,31 @@ class Transact extends AbstractService
                 $db->rollBack();
                 return 'invalid_amount';
             }
-            $faucetDayStart = 0;
-            if ($this->inflationApplies($currencyId)) {
-                $settings = $this->inflationSettings();
-                if ($settings['enabled']) {
-                    $balance = (float)$db->fetchOne(
-                        'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
-                        [$userId, $currencyId]
-                    );
-                    // Redeem is all-or-nothing — a capped code stays
-                    // unused instead of half-consumed — while adjust() takes
-                    // partial credit; both verdicts come out of credited().
-                    // Faucet rows only when the faucet is on (historic redeem
-                    // behavior); adjust() alone keeps the always-track ledger
-                    // for a mid-day faucet switch-on.
-                    $earnedToday = 0.0;
-                    if ($settings['faucet'] > 0) {
-                        $faucetDayStart = self::dayStart();
-                        $earnedToday = (float)$db->fetchOne(
-                            'SELECT COALESCE(amount, 0) FROM xf_oc_faucet'
-                            . ' WHERE user_id = ? AND currency_id = ? AND day_start = ? FOR UPDATE',
-                            [$userId, $currencyId, $faucetDayStart]
-                        );
-                    }
-                    if (!InflationClamp::fitsFull(
-                        $amount,
-                        $balance,
-                        $earnedToday,
-                        $settings['cap'],
-                        $settings['faucet'],
-                        (int)$currency['decimals']
-                    )) {
-                        $db->rollBack();
-                        return 'capped';
-                    }
-                }
+            // Redeem is all-or-nothing — a capped code stays unused instead
+            // of half-consumed — while adjust() takes partial credit; the
+            // shared mint module owns the clamp, ledger commit and faucet row.
+            // Faucet rows only when the faucet is on (historic redeem
+            // behavior); adjust() alone keeps the always-track ledger for a
+            // mid-day faucet switch-on.
+            $verdict = $this->inflationMint()->commitAllOrNothing(
+                $userId,
+                $currencyId,
+                $amount,
+                (int)$currency['decimals'],
+                [
+                    'trigger' => Ledger::TRIGGER_REDEEM,
+                    'content_type' => 'code',
+                    'content_id' => (int)$row['code_id'],
+                    'note' => 'code #' . (int)$row['code_id'],
+                ]
+            );
+            if ($verdict === 'capped') {
+                $db->rollBack();
+                return 'capped';
             }
-            if (!$this->allowsResultingBalance($userId, $currencyId, $amount, (int)$currency['allow_negative'])) {
+            if ($verdict !== 'ok') {
                 $db->rollBack();
                 return 'invalid_amount';
-            }
-
-            $this->applyBalanceDelta($userId, $currencyId, $amount);
-            $db->insert('xf_oc_transaction', [
-                'user_id' => $userId,
-                'currency_id' => $currencyId,
-                'amount' => $amount,
-                'trigger' => Ledger::TRIGGER_REDEEM,
-                'content_type' => 'code',
-                'content_id' => (int)$row['code_id'],
-                'note' => 'code #' . (int)$row['code_id'],
-                'log_date' => \XF::$time,
-            ]);
-            if ($faucetDayStart > 0) {
-                $this->trackFaucetMint($userId, $currencyId, $faucetDayStart, $amount);
             }
             $db->query(
                 'UPDATE xf_oc_code SET uses = uses + 1 WHERE code_id = ?',
@@ -831,6 +679,25 @@ class Transact extends AbstractService
         return new LedgerWrite($this->db(), function (): int {
             return $this->primaryCurrencyId();
         }, $this->requestCache());
+    }
+
+    /**
+     * Shared member-mint module: inflation settings/applicability, the
+     * clamp verdict, the LedgerWrite commit and faucet tracking.
+     */
+    public function inflationMint(): InflationMint
+    {
+        return new InflationMint(
+            $this->db(),
+            $this->app->options(),
+            function (): int {
+                return $this->primaryCurrencyId();
+            },
+            $this->ledgerWrite(),
+            function (): int {
+                return self::dayStart();
+            }
+        );
     }
 
     /**
@@ -862,7 +729,7 @@ class Transact extends AbstractService
         return new DemurrageRunner(
             $db,
             function (): array {
-                return $this->inflationSettings();
+                return $this->inflationMint()->settings();
             },
             $currencyId,
             $this->ledgerWrite(),
@@ -946,28 +813,6 @@ class Transact extends AbstractService
             return $shifted - ($shifted % 86400) - $offsetHours * 3600;
         }
         return $now - ($now % 86400);
-    }
-
-    /**
-     * Inflation settings, primary currency only. Amounts are in currency
-     * units; 0 disables the individual lever.
-     */
-    protected function inflationSettings(): array
-    {
-        $options = $this->app->options();
-        $rate = (float)($options->ocInflationDemurrageRate ?? 0);
-        return [
-            'enabled' => (bool)($options->ocInflationEnabled ?? false),
-            'cap' => max(0.0, (float)($options->ocInflationBalanceCap ?? 0)),
-            'faucet' => max(0.0, (float)($options->ocInflationFaucetDaily ?? 0)),
-            'rate' => max(0.0, min(100.0, $rate)),
-            'days' => max(1, (int)($options->ocInflationDemurrageDays ?? 7)),
-        ];
-    }
-
-    protected function inflationApplies(int $currencyId): bool
-    {
-        return $currencyId > 0 && $currencyId === $this->primaryCurrencyId();
     }
 
     /**
@@ -1129,7 +974,7 @@ class Transact extends AbstractService
         if ($amounts === []) {
             return true;
         }
-        $settings = $this->inflationSettings();
+        $settings = $this->inflationMint()->settings();
         $db = $this->db();
         $balance = (float)$db->fetchOne(
             'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
@@ -1194,20 +1039,10 @@ class Transact extends AbstractService
                 // the user row then the balance row, cannot deadlock with this
                 // rebuild (which used to lock balances first).
                 $db->query('SELECT user_id FROM xf_user ORDER BY user_id FOR UPDATE');
-                $db->query('DELETE FROM xf_oc_balance');
                 // Live members only: ledger rows for deleted users stay as
                 // financial history but must not resurrect balance rows (the
                 // demurrage burn skips orphans the same way).
-                $stmt = $db->query(
-                    'INSERT INTO xf_oc_balance (user_id, currency_id, balance)'
-                    . ' SELECT combined.user_id, combined.currency_id, SUM(combined.amount) FROM ('
-                    . 'SELECT user_id, currency_id, balance AS amount FROM xf_oc_snapshot'
-                    . ' UNION ALL SELECT user_id, currency_id, amount FROM xf_oc_transaction'
-                    . ') AS combined INNER JOIN xf_user AS u ON u.user_id = combined.user_id'
-                    . ' GROUP BY combined.user_id, combined.currency_id'
-                );
-                $rows = (int)$stmt->rowsAffected();
-                $this->resyncPrimaryMirror(null, null);
+                $rows = $this->ledgerWrite()->rebuildBalances();
                 $db->commit();
             } catch (\Throwable $e) {
                 $db->rollBack();
@@ -1229,21 +1064,7 @@ class Transact extends AbstractService
                 'SELECT user_id FROM xf_user WHERE user_id > ? AND user_id <= ? ORDER BY user_id FOR UPDATE',
                 [$startAfterUserId, $endUserId]
             );
-            $db->query(
-                'DELETE FROM xf_oc_balance WHERE user_id > ? AND user_id <= ?',
-                [$startAfterUserId, $endUserId]
-            );
-            $stmt = $db->query(
-                'INSERT INTO xf_oc_balance (user_id, currency_id, balance)'
-                . ' SELECT combined.user_id, combined.currency_id, SUM(combined.amount) FROM ('
-                . 'SELECT user_id, currency_id, balance AS amount FROM xf_oc_snapshot WHERE user_id > ? AND user_id <= ?'
-                . ' UNION ALL SELECT user_id, currency_id, amount FROM xf_oc_transaction WHERE user_id > ? AND user_id <= ?'
-                . ') AS combined INNER JOIN xf_user AS u ON u.user_id = combined.user_id'
-                . ' GROUP BY combined.user_id, combined.currency_id',
-                [$startAfterUserId, $endUserId, $startAfterUserId, $endUserId]
-            );
-            $rows = (int)$stmt->rowsAffected();
-            $this->resyncPrimaryMirror($startAfterUserId, $endUserId);
+            $rows = $this->ledgerWrite()->rebuildBalances($startAfterUserId, $endUserId);
             $db->commit();
         } catch (\Throwable $e) {
             $db->rollBack();
@@ -1267,20 +1088,5 @@ class Transact extends AbstractService
             $next = $result['next'];
         } while ($next !== null);
         return $rows;
-    }
-
-    protected function resyncPrimaryMirror(?int $startAfterUserId, ?int $endUserId): void
-    {
-        $db = $this->db();
-        $primaryId = $this->primaryCurrencyId();
-        $sql = 'UPDATE xf_user u LEFT JOIN xf_oc_balance b ON b.user_id = u.user_id AND b.currency_id = ?'
-            . ' SET u.oc_credits = COALESCE(b.balance, 0)';
-        $params = [$primaryId];
-        if ($startAfterUserId !== null && $endUserId !== null) {
-            $sql .= ' WHERE u.user_id > ? AND u.user_id <= ?';
-            $params[] = $startAfterUserId;
-            $params[] = $endUserId;
-        }
-        $db->query($sql, $params);
     }
 }

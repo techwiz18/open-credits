@@ -247,12 +247,147 @@ class InflationControlTest extends IntegrationTestCase
 
         $granted = null;
         $this->assertSame('capped', $this->transact->redeem($this->memberId, $code, $granted));
+        $this->assertNull($granted);
         $this->assertSame(
             0,
             (int)$this->db->fetchOne('SELECT uses FROM xf_oc_code WHERE code = ?', [$code]),
             'A capped redeem must not consume the code.'
         );
         $this->assertEqualsWithDelta(0.0, $this->transact->getBalance($this->memberId, $this->currencyId), 0.0001);
+        $this->assertSame(0, $this->redeemRowCount());
+        $this->assertSame(0, $this->faucetRowCount());
+    }
+
+    public function testRedeemWithoutFaucetCommitsThroughLedgerWithoutFaucetRow(): void
+    {
+        \XF::app()->options()->ocInflationBalanceCap = 10;
+        $code = $this->seedRedeemCode(5.0);
+
+        $granted = null;
+        $this->assertSame('ok', $this->transact->redeem($this->memberId, $code, $granted));
+
+        $this->assertSame(['amount' => 5.0, 'currency_id' => $this->currencyId], $granted);
+        $this->assertEqualsWithDelta(5.0, $this->transact->getBalance($this->memberId, $this->currencyId), 0.0001);
+        $this->assertSame(
+            1,
+            (int)$this->db->fetchOne('SELECT uses FROM xf_oc_code WHERE code = ?', [$code])
+        );
+        $this->assertSame(1, $this->redeemRowCount());
+        $this->assertSame(0, $this->faucetRowCount(), 'Redeem tracks the faucet only when it is on.');
+    }
+
+    public function testRedeemFaucetRecordsOnlySuccessfulMints(): void
+    {
+        \XF::app()->options()->ocInflationFaucetDaily = 8;
+        $small = $this->seedRedeemCode(5.0);
+
+        $granted = null;
+        $this->assertSame('ok', $this->transact->redeem($this->memberId, $small, $granted));
+        $this->assertEqualsWithDelta(
+            5.0,
+            (float)$this->db->fetchOne(
+                'SELECT COALESCE(amount, 0) FROM xf_oc_faucet WHERE user_id = ? AND currency_id = ? AND day_start = ?',
+                [$this->memberId, $this->currencyId, Transact::dayStart()]
+            ),
+            0.0001
+        );
+
+        $big = $this->seedRedeemCode(5.0);
+        $this->assertSame('capped', $this->transact->redeem($this->memberId, $big, $granted));
+        $this->assertSame(
+            0,
+            (int)$this->db->fetchOne('SELECT uses FROM xf_oc_code WHERE code = ?', [$big]),
+            'A faucet-capped redeem leaves the code unused.'
+        );
+        $this->assertSame(1, $this->faucetRowCount(), 'A capped redeem writes no faucet row.');
+        $this->assertSame(1, $this->redeemRowCount());
+    }
+
+    public function testRedeemEventFiresOnlyAfterCommit(): void
+    {
+        $extension = \XF::app()->extension();
+        $listenersProp = new \ReflectionProperty($extension, 'listeners');
+        $originalListeners = $listenersProp->getValue($extension);
+        $seen = [];
+        $listeners = $originalListeners;
+        $key = '__octest_redeem_event';
+        $listeners['oc_credits_adjust'][$key][] = function (...$args) use (&$seen): void {
+            $seen[] = ['args' => $args, 'inTransaction' => \XF::db()->inTransaction()];
+        };
+        $listenersProp->setValue($extension, $listeners);
+        try {
+            $code = $this->seedRedeemCode(5.0);
+            $granted = null;
+            $this->assertSame('ok', $this->transact->redeem($this->memberId, $code, $granted));
+
+            $this->assertCount(1, $seen);
+            $this->assertFalse($seen[0]['inTransaction'], 'The event fires after commit.');
+            $codeId = (int)$this->db->fetchOne('SELECT code_id FROM xf_oc_code WHERE code = ?', [$code]);
+            $this->assertSame(
+                [$this->memberId, $this->currencyId, 5.0, 'redeem', $codeId],
+                $seen[0]['args']
+            );
+
+            $capped = $this->seedRedeemCode(5.0, 1);
+            \XF::app()->options()->ocInflationBalanceCap = 5;
+            $this->assertSame('capped', $this->transact->redeem($this->memberId, $capped, $granted));
+            $this->assertCount(1, $seen, 'A refused mint fires no event.');
+        } finally {
+            $listenersProp->setValue($extension, $originalListeners);
+        }
+    }
+
+    public function testRedeemKeepsValidityVerdicts(): void
+    {
+        $unknown = Code::generate();
+        $this->assertSame('not_found', $this->transact->redeem($this->memberId, $unknown));
+
+        $inactive = $this->seedRedeemCode(5.0, 0);
+        $this->assertSame('inactive', $this->transact->redeem($this->memberId, $inactive));
+
+        $expired = $this->seedRedeemCode(5.0, 1, \XF::$time - 1);
+        $this->assertSame('expired', $this->transact->redeem($this->memberId, $expired));
+
+        $exhausted = $this->seedRedeemCode(5.0, 1, 0, 1);
+        $this->assertSame('exhausted', $this->transact->redeem($this->memberId, $exhausted));
+
+        $this->assertSame(0, $this->redeemRowCount(), 'Refused redeems write no ledger row.');
+        $this->assertEqualsWithDelta(0.0, $this->transact->getBalance($this->memberId, $this->currencyId), 0.0001);
+    }
+
+    protected function seedRedeemCode(
+        float $amount,
+        int $active = 1,
+        int $expiry = 0,
+        int $uses = 0
+    ): string {
+        $code = Code::generate();
+        $this->db->insert('xf_oc_code', [
+            'code' => $code,
+            'currency_id' => $this->currencyId,
+            'amount' => $amount,
+            'max_uses' => 1,
+            'uses' => $uses,
+            'expiry_date' => $expiry,
+            'active' => $active,
+        ]);
+        return $code;
+    }
+
+    protected function redeemRowCount(): int
+    {
+        return (int)$this->db->fetchOne(
+            'SELECT COUNT(*) FROM xf_oc_transaction WHERE user_id = ? AND currency_id = ? AND `trigger` = ?',
+            [$this->memberId, $this->currencyId, 'redeem']
+        );
+    }
+
+    protected function faucetRowCount(): int
+    {
+        return (int)$this->db->fetchOne(
+            'SELECT COUNT(*) FROM xf_oc_faucet WHERE user_id = ? AND currency_id = ?',
+            [$this->memberId, $this->currencyId]
+        );
     }
 
     public function testTransfersDoNotHitTheCap(): void
@@ -539,6 +674,115 @@ class InflationControlTest extends IntegrationTestCase
         ));
         $this->assertEqualsWithDelta(4.0, $second, 0.0001, 'Custom triggers share one faucet.');
         $this->assertEqualsWithDelta(10.0, $this->transact->getBalance($this->memberId, $this->currencyId), 0.0001);
+    }
+
+    public function testAdjustPartialCreditTracksFaucetForMidDaySwitchOn(): void
+    {
+        $options = \XF::app()->options();
+        $options->ocInflationBalanceCap = 6;
+        $options->ocInflationFaucetDaily = 0;
+
+        $credited = null;
+        $this->assertTrue($this->transact->adjust(
+            $this->memberId, $this->currencyId, 10.0, 'custom_adjust', 0, '', '', true, $credited
+        ));
+        $this->assertEqualsWithDelta(6.0, $credited, 0.0001, 'The cap trims the member-facing adjustment.');
+        $this->assertEqualsWithDelta(
+            6.0,
+            (float)$this->db->fetchOne(
+                'SELECT COALESCE(amount, 0) FROM xf_oc_faucet WHERE user_id = ? AND currency_id = ?',
+                [$this->memberId, $this->currencyId]
+            ),
+            0.0001,
+            'Adjustments track the faucet tally even while the faucet is off.'
+        );
+        $rows = $this->adjustRows();
+        $this->assertCount(1, $rows);
+        $this->assertEqualsWithDelta(6.0, (float)$rows[0], 0.0001);
+
+        // Switch the faucet on mid-day: this morning's 6 still counts.
+        $options->ocInflationBalanceCap = 0;
+        $options->ocInflationFaucetDaily = 8;
+        $credited = null;
+        $this->assertTrue($this->transact->adjust(
+            $this->memberId, $this->currencyId, 5.0, 'custom_adjust', 0, '', '', true, $credited
+        ));
+        $this->assertEqualsWithDelta(2.0, $credited, 0.0001);
+        $this->assertEqualsWithDelta(8.0, $this->transact->getBalance($this->memberId, $this->currencyId), 0.0001);
+
+        $credited = null;
+        $this->assertFalse(
+            $this->transact->adjust(
+                $this->memberId, $this->currencyId, 5.0, 'custom_adjust', 0, '', '', true, $credited
+            ),
+            'An exhausted faucet clamps a member-facing adjustment to zero.'
+        );
+        $this->assertNull($credited);
+        $this->assertCount(2, $this->adjustRows(), 'A zero clamp writes no ledger row.');
+        $this->assertEqualsWithDelta(
+            8.0,
+            (float)$this->db->fetchOne(
+                'SELECT COALESCE(amount, 0) FROM xf_oc_faucet WHERE user_id = ? AND currency_id = ?',
+                [$this->memberId, $this->currencyId]
+            ),
+            0.0001,
+            'A zero clamp writes no faucet row.'
+        );
+    }
+
+    public function testTrustedAdjustBypassesInflationAndFaucetTracking(): void
+    {
+        $options = \XF::app()->options();
+        $options->ocInflationBalanceCap = 1;
+        $options->ocInflationFaucetDaily = 1;
+
+        $credited = null;
+        $this->assertTrue($this->transact->adjust(
+            $this->memberId, $this->currencyId, 5.0, 'admin_adjust', 0, '', '', false, $credited
+        ));
+        $this->assertEqualsWithDelta(5.0, $credited, 0.0001);
+        $this->assertEqualsWithDelta(5.0, $this->transact->getBalance($this->memberId, $this->currencyId), 0.0001);
+        $this->assertSame(0, $this->faucetRowCount(), 'Trusted adjustments bypass faucet tracking.');
+        $rows = $this->adjustRows('admin_adjust');
+        $this->assertCount(1, $rows);
+        $this->assertEqualsWithDelta(5.0, (float)$rows[0], 0.0001);
+    }
+
+    public function testAdjustEventFiresOnlyAfterCommit(): void
+    {
+        $extension = \XF::app()->extension();
+        $listenersProp = new \ReflectionProperty($extension, 'listeners');
+        $originalListeners = $listenersProp->getValue($extension);
+        $seen = [];
+        $listeners = $originalListeners;
+        $key = '__octest_adjust_event';
+        $listeners['oc_credits_adjust'][$key][] = function (...$args) use (&$seen): void {
+            $seen[] = ['args' => $args, 'inTransaction' => \XF::db()->inTransaction()];
+        };
+        $listenersProp->setValue($extension, $listeners);
+        try {
+            \XF::app()->options()->ocInflationFaucetDaily = 8;
+            $credited = null;
+            $this->assertTrue($this->transact->adjust(
+                $this->memberId, $this->currencyId, 10.0, 'custom_adjust', 42, '', '', true, $credited
+            ));
+
+            $this->assertCount(1, $seen);
+            $this->assertFalse($seen[0]['inTransaction'], 'The event fires after commit.');
+            $this->assertSame(
+                [$this->memberId, $this->currencyId, 8.0, 'custom_adjust', 42],
+                $seen[0]['args'],
+                'The event carries the actual credited amount.'
+            );
+
+            $blocked = null;
+            $this->assertFalse($this->transact->adjust(
+                $this->memberId, $this->currencyId, 5.0, 'custom_adjust', 42, '', '', true, $blocked
+            ));
+            $this->assertCount(1, $seen, 'A clamp to zero fires no event.');
+        } finally {
+            $listenersProp->setValue($extension, $originalListeners);
+        }
     }
 
     /**
@@ -1147,6 +1391,29 @@ class InflationControlTest extends IntegrationTestCase
         $this->assertFalse(
             $this->transact->adjust($this->memberId, $zero, 10.0, self::TRIGGER, 0, '', '', true, $credited),
             '0.50 headroom floors to 0 on a 0-decimal currency.'
+        );
+        $this->assertNull($credited);
+        $this->assertSame(0, (int)$this->db->fetchOne(
+            'SELECT COUNT(*) FROM xf_oc_transaction WHERE currency_id = ?',
+            [$zero]
+        ));
+        $this->assertSame(0, (int)$this->db->fetchOne(
+            'SELECT COUNT(*) FROM xf_oc_faucet WHERE currency_id = ?',
+            [$zero]
+        ));
+    }
+
+    /**
+     * Ledger row amounts for the member's adjustment trigger, oldest first.
+     *
+     * @return array<int, string>
+     */
+    protected function adjustRows(string $trigger = 'custom_adjust'): array
+    {
+        return $this->db->fetchAllColumn(
+            'SELECT amount FROM xf_oc_transaction'
+            . ' WHERE user_id = ? AND currency_id = ? AND `trigger` = ? ORDER BY transaction_id',
+            [$this->memberId, $this->currencyId, $trigger]
         );
     }
 }

@@ -46,9 +46,10 @@ coverage.
 `php -l` and the unit suite both pass undefined variables silently (PHP
 warns; the expression evaluates as intended), so phpstan covers `Service/`
 plus `tests/Unit`. XF parents are analysis-only doubles:
-`tests/bootstrap.php` owns them (it must stay the single definition —
-a second static copy shadows the runtime one and blinds the analysis) and
-`tests/phpstan-bootstrap.php` adds the `XF` facade. Run:
+`tests/bootstrap.php` owns them, including the `XF` facade (it must stay the
+single definition — a second static copy shadows the runtime one and blinds
+the analysis), and `tests/phpstan-bootstrap.php` adds the `XF\Entity\User`
+analysis double. Run:
 
 ```bash
 ./scripts/dev.sh test stan
@@ -93,17 +94,28 @@ Covered today:
   deletes (a `user_id = 0` row is neither previewed nor pruned). It writes only
   under a throwaway member (the rebuild only counts live members, so synthetic
   ids would never rebuild).
-- `ChargeTest` — the `[charge]` service (#5): funds move reader → author, a
-  repeat charge (including a changed price) is a no-op, overdrafts are refused,
-  and self-charges are free. It uses two real members (the service locks user
-  rows) plus a synthetic content id.
+- `RebuildBalancesTest` — `Transact::rebuildAllBalances()` recomputes cached
+  balances and the primary mirror from ledger rows; a scoped-range rebuild
+  leaves members outside its user-id range untouched, and a full rebuild
+  restores every live member.
+- `ChargeTest` — the `[charge]` service (#5): funds move reader → author, one
+  purchase writes exactly two ledger legs, a repeat charge (including a changed
+  price) is a no-op, overdrafts and inactive currencies are refused without
+  writing rows, and self-charges are free. It uses two real members (the service
+  locks user rows) plus a synthetic content id.
+- `TransferLedgerTest` — transfers through the `LedgerWrite` seam: both
+  balances and both ledger rows commit together, each row carrying the
+  counterparty as `content_id`; self, non-positive, zero-rounding,
+  inactive-currency and insufficient transfers move nothing.
 - `ChargeAmountsTest` — the unlock endpoint's parser-based price extractor:
   malformed tags, casing, `[code]`/`[code=rich]`, `[plain]` contents, and
   `maxAmount` picking the highest valid block.
 - `ContentChargeTest` (unit) — the pure [charge] price rules: highest valid
   block wins, and non-positive, over-precise (at the currency's decimals), and
   malformed blocks are ignored; also pins the per-content/member
-  prior-purchase memo with a counting DB stub.
+  prior-purchase memo with a counting DB stub, and purchase wiring through
+  `LedgerWrite`: one two-leg movement, quantized charge row and events, verdict
+  mapping, and inactive/zero-rounded prices refused before `already_paid`.
 - `ChargeAccessTest` (unit) — the pure verdict matrix (`denied` → `author` →
   `staff` → `bypass` → `paid` → `locked`), every exemption and the ownerless
   case.
@@ -135,13 +147,20 @@ Covered today:
 - `InflationControlTest` — #8 against the dev forum under a synthetic primary
   currency: cap fill/skip + admin bypass, faucet clamp + redeem counting,
   duplicate-event and event-toggle faucet stability, custom-trigger sharing,
-  redeem cap/faucet rejection without consuming the code, secondary-currency
-  bypass, disabled no-op, at-cap daily-login claim markers, resumable/forced
-  demurrage with mirror + ledger checks, concurrent-pass busy (single step and
-  multi-batch runner), token-checked cursor advance/completion, time-budget
-  stop then cursor resume, interval skip vs busy, mid-pass disable stop,
-  primary-switch `last_run` seed, orphan purge, 0-decimal
-  headroom flooring, and stale faucet/claim pruning.
+  redeem cap/faucet rejection without consuming the code, all-or-nothing redeem
+  faucet/event/validity verdicts, member-facing adjustment partial credit with
+  mid-day faucet tracking and post-commit events, trusted adjustments bypassing
+  inflation, secondary-currency bypass, disabled no-op, at-cap daily-login
+  claim markers, resumable/forced demurrage with mirror + ledger checks,
+  concurrent-pass busy (single step and multi-batch runner), token-checked
+  cursor advance/completion, time-budget stop then cursor resume, interval
+  skip vs busy, mid-pass disable stop, primary-switch `last_run` seed, orphan
+  purge, 0-decimal headroom flooring, and stale faucet/claim pruning.
+- `InflationMintTest` (unit) — shared member-mint orchestration: inflation
+  settings and applicability, locked balance/faucet reads, all-or-nothing
+  capped verdicts, partial-credit clamping and credited reporting, quantized
+  ledger commits, faucet tallies only after a successful commit, and overdraft
+  policy passthrough.
 - `DemurrageAdaptersTest` — #17 pins the three thin adapters (needs the XF
   boot; no DB writes): the cron budget
   (10s) and interval flag, the admin 25s budget plus `ran = ran || busy`
@@ -158,6 +177,10 @@ Covered today:
 - `LedgerTest` (unit) — the one trigger-label map: every label, the humanised
   unknown-trigger fallback, the awardable subset, and the stored marker strings
   the prune guard relies on.
+- `LedgerWriteTest` (unit) — the ledger row shape (defaults, column-width
+  truncation, per-leg `content_id`) and rebuild return/cache-drop behavior;
+  the rebuilt balances, mirror and user-range scoping are covered by
+  `RebuildBalancesTest` and the public `Transact` entry points.
 - `WalletViewTest` (unit) — the wallet view's rules without XenForo: selection
   fallback order, balance lookup, amount step, show flags, profile-tab mode,
   per-page choice and per-page URLs.

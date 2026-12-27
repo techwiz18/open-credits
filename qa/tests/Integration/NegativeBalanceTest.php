@@ -114,6 +114,33 @@ class NegativeBalanceTest extends TestCase
         );
     }
 
+    public function testNegativeAdjustAllowedWhenCurrencyAllowsNegative(): void
+    {
+        $this->db->update(
+            'xf_oc_currency',
+            ['allow_negative' => 1],
+            'currency_id = ?',
+            [$this->currencyId]
+        );
+        try {
+            $ok = $this->transact->adjust($this->userId, $this->currencyId, -1.00, self::TRIGGER, 0, 'test');
+
+            $this->assertTrue($ok);
+            $this->assertEqualsWithDelta(
+                -11.0,
+                $this->transact->getBalance($this->userId, $this->currencyId),
+                0.0001
+            );
+        } finally {
+            $this->db->update(
+                'xf_oc_currency',
+                ['allow_negative' => 0],
+                'currency_id = ?',
+                [$this->currencyId]
+            );
+        }
+    }
+
     protected function cleanup(): void
     {
         if ($this->userId) {

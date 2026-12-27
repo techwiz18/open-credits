@@ -12,8 +12,9 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `addon.json` | Add-on meta. Current: 1.0.0 / 1000070. Requires XF 2.3.0+, PHP 8.2+ |
 | `Setup.php` | Install/upgrade/uninstall steps. Owns schema + seed data |
 | `Listener.php` | All code-event listener callbacks (no business logic) |
-| `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `LedgerWrite` and `HistoryPrune` modules and keeps the public API integrators call |
-| `Service/LedgerWrite.php` | **The one author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; callers own the transaction and the post-commit event, and every commit drops the request cache |
+| `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `LedgerWrite`, `InflationMint`, `DemurrageRunner`, `BackfillRunner` and `HistoryPrune` modules and keeps the public API integrators call |
+| `Service/LedgerWrite.php` | **The one runtime author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; `rebuildBalances()` recomputes cached balances and the mirror for rebuilds, and `purgeBalance()` drops a deleted member's row. Callers own the transaction and the post-commit event, and every write drops the request cache. Only one-time `Setup` migrations write balances outside it |
+| `Service/InflationMint.php` | **The shared member-mint seam in front of `LedgerWrite`**: owns inflation settings and applicability, the locked balance and daily-faucet allowance reads, the clamp verdict, the `LedgerWrite::commit()` call, and the faucet row recorded inside the caller's transaction only after a successful commit. Redeem uses its all-or-nothing mode; member-facing adjustments use its partial-credit mode and track the faucet ledger whenever inflation is enabled (trusted adjustments bypass inflation). Callers own the transaction, user/code locks and post-commit event |
 | `Service/RequestCache.php` | **The one request-scoped memo**: balance rows, active event rows, the primary currency id, the charge price/unlock-count state and the per-request `ContentCharge` instance. Writes call `invalidate()`; tests call `reset()` |
 | `Service/Ledger.php` | Ledger vocabulary: the one trigger-label map (`label()`, award-only `eventTriggers()`), trigger constants, and stored markers (`NOTE_BACKFILL`, `NOTE_REACTION_PREFIX`) shared by history, alerts, and the prune guard |
 | `Service/AccountStanding.php` | **The one account-standing rule**: four verdicts (earn, receive, send, unlock) over one state table, pure so every money path reads the same decision |
@@ -21,7 +22,7 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Service/DemurrageRunner.php` | Demurrage pass lifecycle behind `run(batchSize, force, budget) → busy / done / resume`; owns the burn math (`burn()`) and the "pass can run" verdict, so preview and the pass share one formula; burns and orphan purges go through the `LedgerWrite` module supplied by `Transact` |
 | `Service/BackfillRunner.php` | Historical-backfill lifecycle behind `preview()` and `run(eventIds, scope, force, batchSize) → done / incomplete / rebuild_failed / no_events / no_eligible_events / inactive_currencies`; owns the candidate query, the `AwardScope` tally, the batch loop, the resume/completion marker, and the post-run rebuild, so preview and the run share one query; ledger rows go through the `LedgerWrite` module supplied by `Transact` |
 | `Service/HistoryPrune.php` | **The one history-prune module**: `preview()` and `run()` over one `deletable()` predicate and one current-day cutoff; batches per-member snapshots; `Transact::pruneHistory()` and the admin Tools preview/save both go through it |
-| `Service/ContentCharge.php` | `[charge]` premium-content module: the one access verdict (built on `ChargeAccess`), parser-based post price (highest valid block), idempotent per-(content, member, currency) purchase, paid/unlock-count reads, orphan unlock-row purge, and the per-request prior-purchase memo |
+| `Service/ContentCharge.php` | `[charge]` premium-content module: the one access verdict (built on `ChargeAccess`), parser-based post price (highest valid block), idempotent per-(content, member, currency) purchase (charge row plus one two-leg `LedgerWrite` movement), paid/unlock-count reads, orphan unlock-row purge, and the per-request prior-purchase memo |
 | `Service/ChargeAccess.php` | **The one charge-access verdict table**: `denied` → `author` → `staff` → `bypass` → `paid` → `locked`, pure so render and unlock share one answer |
 | `Entity/Currency.php`, `Entity/CreditEvent.php`, `Entity/Transaction.php` | Entity structures for the 3 tables |
 | `BbCode/Charge.php` | `[charge=X]` renderer: view gates, locked box, author stats |
@@ -107,8 +108,9 @@ un-react/re-react cycles pay once per reactor per content. Threads/replies
 created under moderation award on the visible transition. Events may carry
 forum/usergroup restrictions (`xf_oc_event.forum_ids`, `usergroup_ids`);
 forum scoping applies to thread/post content, group scoping to all earn paths.
-Transfers floor at zero and never overdraw; `adjust()` stays unrestricted for
-admin tooling. Registration day skips the daily bonus (`register_date` check).
+Transfers floor at zero and never overdraw; `adjust()` obeys the currency's
+`allow_negative` policy (below). Registration day skips the daily bonus
+(`register_date` check).
 Rebuilds use `Transact::rebuildAllBalances()` (ledger → `xf_oc_balance` rows +
 primary mirror in `xf_user.oc_credits`).
 `Transact::getBalance()` reads the cached row (missing = 0). Every committed
@@ -157,12 +159,19 @@ change fires the `oc_credits_adjust` code event with
   `awardByTrigger`, redemptions) to the headroom / remaining allowance; the
   headroom is floored to the currency's smallest unit so legacy sub-unit
   balances cannot round their way over the cap. The faucet is tracked in
-  `xf_oc_faucet`, never derived from event rows. Redeems reject with `capped`
-  (code left unused) when they would breach the cap or exhaust the faucet.
-  Transfers and charges are supply-neutral and never clamped. The public
-  `adjust()` is privileged and bypasses both; member-facing callers pass
-  `$respectInflation = true`. A daily award clamped to zero by an exhausted faucet writes a marker
-  in `xf_oc_daily_claim`, so the per-request visitor path short-circuits; cap-bound clamps leave no marker since headroom can free later the same day.
+  `xf_oc_faucet`, never derived from event rows. Member mints go through the
+  shared `InflationMint` module and `LedgerWrite`. Redeems are all-or-nothing:
+  a capped code stays unused and returns `capped`; their faucet row commits
+  only with a successful mint and only when the faucet is on. Member-facing
+  `adjust()` callers pass `$respectInflation = true` and take partial credit
+  from the clamp, reporting the actual credited amount; adjustments track the
+  faucet row whenever inflation is enabled even if the faucet is currently off,
+  so switching it on mid-day still sees the morning's earnings. Transfers and
+  charges are supply-neutral and never clamped. The public `adjust()` is
+  privileged and bypasses inflation by default. A daily award clamped to zero
+  by an exhausted faucet writes a marker in `xf_oc_daily_claim`, so the
+  per-request visitor path short-circuits; cap-bound clamps leave no marker
+  since headroom can free later the same day.
   Demurrage burns `rate%` of positive primary balances once per `days`,
   rounds to the currency, floors at zero, skips (and purges the cached rows
   of) deleted members, and runs from a resumable pass owned by
@@ -268,16 +277,21 @@ change fires the `oc_credits_adjust` code event with
 
 ## Conventions for new work
 
-* Never write balances or insert ledger rows outside `Service/LedgerWrite.php`
-  (callers reach it through `Transact::ledgerWrite()`; `Transact` still holds
-  its legacy `applyBalanceDelta` until the last caller moves). `DemurrageRunner`
-  and `BackfillRunner` mutate balances only through the module.
+* Never write balances, the primary-currency mirror or insert ledger rows
+  outside `Service/LedgerWrite.php` (callers reach it through
+  `Transact::ledgerWrite()`); only one-time `Setup` migrations are exempt.
+  `Transact::adjust()`, `Transact::transfer()`, `Transact::redeem()`,
+  `ContentCharge`, `DemurrageRunner`, `BackfillRunner` and the balance rebuild
+  all write through the module, and member mints go through the shared
+  `InflationMint` seam on top of it. `scripts/check-balance-writes.sh` enforces
+  the boundary with only `LedgerWrite` and `Setup` allowlisted.
 * Test stubs derive canned service results from the owner's factory (a stub
   subclass may call the protected `result()`), never hand-copy the keys, so a
   new result field flows through one definition.
 * Domain logic that is not an XF service is a plain class under `Service/`
-  (`AwardScope`, `AccountStanding`, `InflationClamp`, `LedgerWrite`, `DemurrageRunner`,
-  `BackfillRunner`, `HistoryPrune`, `ContentCharge`, `ChargeAccess`, `WalletView`), constructed
+  (`AwardScope`, `AccountStanding`, `InflationClamp`, `InflationMint`, `LedgerWrite`,
+  `DemurrageRunner`, `BackfillRunner`, `HistoryPrune`, `ContentCharge`, `ChargeAccess`,
+  `WalletView`), constructed
   directly or through a `Transact` factory. You do not need `\XF::app()->service()` for it.
 * Presentation decisions for the wallet live in `Service/WalletView`, not in
   the controller, entity getters, widget or templates. Add a view rule there so
@@ -287,14 +301,15 @@ change fires the `oc_credits_adjust` code event with
   and `RequestCache::instance()` via `Transact::requestCache()` for read paths.
   It holds balance rows, event rows, the primary currency id, the charge
   price/unlock-count state and the one `ContentCharge` instance. Production
-  writes call `invalidate()` from `LedgerWrite::commit()`/`purgeBalance()`, the
-  legacy adjust/transfer/redeem post-commit paths, the balance rebuild,
-  `HistoryPrune::run()`, the admin currency switch, and the charge purchase
-  post-commit, so a new write path cannot serve a stale read. `Listener::visitorSetup()`
+  writes call `invalidate()` from `LedgerWrite::commit()`/`purgeBalance()`/
+  `rebuildBalances()`, the `Transact` adjust/redeem/rebuild post-commit paths,
+  `HistoryPrune::run()`, and the admin currency switch, so a new write path
+  cannot serve a stale read. `Listener::visitorSetup()`
   calls `RequestCache::reset()` at the request boundary; tests call it between
   cases. There is no per-section clear method left to call. `ContentCharge` keeps
   its prior-purchase memo as an instance property inside the cache, and a
-  purchase invalidates the cache so the next access check is DB-fresh.
+  purchase writes through `LedgerWrite::commit()`, which invalidates the cache
+  so the next access check is DB-fresh.
   `BbCode\Charge` reads its post price and unlock count through the same cache
   instead of keeping statics of its own.
 * Id-list parsing (JSON columns, comma-separated form input) lives in exactly

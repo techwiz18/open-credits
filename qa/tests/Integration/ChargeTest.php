@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OpenCredits\Credits\Tests\Integration;
 
+use OpenCredits\Credits\Service\RequestCache;
 use OpenCredits\Credits\Service\Transact;
 
 /**
@@ -100,6 +101,79 @@ class ChargeTest extends IntegrationTestCase
         );
     }
 
+    public function testChargeWritesBothLedgerLegsThroughLedgerWrite(): void
+    {
+        $result = $this->transact->chargeForContent(
+            $this->payerId,
+            $this->authorId,
+            $this->currencyId,
+            10.00,
+            self::CONTENT_TYPE,
+            self::CONTENT_ID
+        );
+
+        $this->assertSame('ok', $result);
+        $rows = $this->db->fetchAll(
+            'SELECT user_id, currency_id, amount, note FROM xf_oc_transaction'
+            . ' WHERE content_type = ? AND content_id = ? AND `trigger` = ? ORDER BY transaction_id',
+            [self::CONTENT_TYPE, self::CONTENT_ID, 'charge']
+        );
+        $this->assertCount(2, $rows, 'One purchase writes exactly two ledger legs');
+        $this->assertSame($this->payerId, (int)$rows[0]['user_id']);
+        $this->assertSame($this->currencyId, (int)$rows[0]['currency_id']);
+        $this->assertEqualsWithDelta(-10.0, (float)$rows[0]['amount'], 0.0001);
+        $this->assertSame('Charge: post #' . self::CONTENT_ID, $rows[0]['note']);
+        $this->assertSame($this->authorId, (int)$rows[1]['user_id']);
+        $this->assertSame($this->currencyId, (int)$rows[1]['currency_id']);
+        $this->assertEqualsWithDelta(10.0, (float)$rows[1]['amount'], 0.0001);
+        $this->assertSame('Charge: post #' . self::CONTENT_ID, $rows[1]['note']);
+    }
+
+    public function testInactiveCurrencyPurchaseWritesNothing(): void
+    {
+        $originalActive = (int)$this->db->fetchOne(
+            'SELECT active FROM xf_oc_currency WHERE currency_id = ?',
+            [$this->currencyId]
+        );
+        $payerBefore = $this->transact->getBalance($this->payerId, $this->currencyId);
+        $authorBefore = $this->transact->getBalance($this->authorId, $this->currencyId);
+        $this->db->update('xf_oc_currency', ['active' => 0], 'currency_id = ?', [$this->currencyId]);
+        RequestCache::reset();
+        try {
+            $result = $this->transact->chargeForContent(
+                $this->payerId,
+                $this->authorId,
+                $this->currencyId,
+                10.00,
+                self::CONTENT_TYPE,
+                self::CONTENT_ID
+            );
+
+            $this->assertSame('invalid', $result);
+            $this->assertSame(
+                0,
+                (int)$this->db->fetchOne(
+                    'SELECT COUNT(*) FROM xf_oc_charge WHERE content_type = ? AND content_id = ?',
+                    [self::CONTENT_TYPE, self::CONTENT_ID]
+                ),
+                'A failed commit writes no charge row'
+            );
+            $this->assertSame(
+                0,
+                (int)$this->db->fetchOne(
+                    'SELECT COUNT(*) FROM xf_oc_transaction WHERE content_type = ? AND content_id = ? AND `trigger` = ?',
+                    [self::CONTENT_TYPE, self::CONTENT_ID, 'charge']
+                ),
+                'A failed commit writes no ledger rows'
+            );
+            $this->assertEqualsWithDelta($payerBefore, $this->transact->getBalance($this->payerId, $this->currencyId), 0.0001);
+            $this->assertEqualsWithDelta($authorBefore, $this->transact->getBalance($this->authorId, $this->currencyId), 0.0001);
+        } finally {
+            $this->db->update('xf_oc_currency', ['active' => $originalActive], 'currency_id = ?', [$this->currencyId]);
+            RequestCache::reset();
+        }
+    }
+
     public function testChargeIsIdempotent(): void
     {
         $first = $this->transact->chargeForContent(
@@ -152,6 +226,14 @@ class ChargeTest extends IntegrationTestCase
         $this->assertSame('no_funds', $result);
         $this->assertFalse(
             $this->transact->hasPaidForContent($this->payerId, self::CONTENT_TYPE, self::CONTENT_ID, $this->currencyId)
+        );
+        $this->assertSame(
+            0,
+            (int)$this->db->fetchOne(
+                'SELECT COUNT(*) FROM xf_oc_transaction WHERE content_type = ? AND content_id = ? AND `trigger` = ?',
+                [self::CONTENT_TYPE, self::CONTENT_ID, 'charge']
+            ),
+            'A refused charge writes no ledger rows'
         );
     }
 

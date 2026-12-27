@@ -76,6 +76,27 @@ namespace XF\Service {
 }
 
 namespace {
+    if (!class_exists('XF', false)) {
+        class XF
+        {
+            /** @var int */
+            public static $time = 0;
+            /** @return mixed */
+            public static function app()
+            {
+                return null;
+            }
+            /** @return mixed */
+            public static function db()
+            {
+                return null;
+            }
+            public static function logException(\Throwable $e, $display = null, $message = null): void
+            {
+            }
+        }
+    }
+
     // Addon root: repo layout (<repo>/addon-src/OpenCredits/Credits) by
     // default; override with OC_ADDON_SRC when the checkout is mounted
     // elsewhere (e.g. a temp copy inside the web container).

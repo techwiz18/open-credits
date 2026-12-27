@@ -5,16 +5,28 @@ declare(strict_types=1);
 namespace OpenCredits\Credits\Tests\Unit;
 
 use OpenCredits\Credits\Service\LedgerWrite;
+use OpenCredits\Credits\Service\RequestCache;
 use PHPUnit\Framework\TestCase;
 
 /**
  * The ledger row shape: column-width truncation, defaults for optional
  * movement fields, and the per-leg content_id (a transfer writes the other
- * member's id on each leg). Pure — commit()'s locks and deltas are covered by
- * the integration suite through the public Transact methods.
+ * member's id on each leg). rebuildBalances()'s return value and cache drop
+ * are pinned here; rebuilt balances, mirror and user-range scoping are
+ * covered by the integration suite through the public Transact methods.
  */
 class LedgerWriteTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        RequestCache::reset();
+    }
+
+    protected function tearDown(): void
+    {
+        RequestCache::reset();
+    }
+
     protected function movement(array $overrides = []): array
     {
         return array_merge([
@@ -79,5 +91,50 @@ class LedgerWriteTest extends TestCase
 
         $this->assertSame(12, $row['event_id']);
         $this->assertSame('post', $row['content_type']);
+    }
+
+    public function testRebuildBalancesReturnsRowCountAndDropsCachedBalances(): void
+    {
+        $db = new LedgerWriteRebuildDbStub(3);
+        $cache = RequestCache::instance();
+        $cache->storeBalances(7, true, [['currency_id' => 1, 'balance' => '1.00']]);
+        $ledger = new LedgerWrite($db, static function (): int {
+            return 1;
+        }, $cache);
+
+        $this->assertSame(3, $ledger->rebuildBalances());
+        $this->assertFalse($cache->hasBalances(7, true), 'A rebuild drops cached balances');
+    }
+}
+
+class LedgerWriteRebuildDbStub
+{
+    public int $rows;
+
+    public function __construct(int $rows)
+    {
+        $this->rows = $rows;
+    }
+
+    /**
+     * @param array<int, mixed> $params
+     * @return object
+     */
+    public function query($sql, array $params = [])
+    {
+        $rows = $this->rows;
+        return new class($rows) {
+            private int $rows;
+
+            public function __construct(int $rows)
+            {
+                $this->rows = $rows;
+            }
+
+            public function rowsAffected(): int
+            {
+                return $this->rows;
+            }
+        };
     }
 }
