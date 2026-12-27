@@ -13,8 +13,8 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Setup.php` | Install/upgrade/uninstall steps. Owns schema + seed data |
 | `Listener.php` | All code-event listener callbacks (no business logic) |
 | `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `LedgerWrite`, `InflationMint`, `DemurrageRunner`, `BackfillRunner` and `HistoryPrune` modules and keeps the public API integrators call |
-| `Service/LedgerWrite.php` | **The one author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; callers own the transaction and the post-commit event, and every commit drops the request cache |
-| `Service/InflationMint.php` | **The shared member-mint module**: owns inflation settings and applicability, the locked balance and daily-faucet allowance reads, the clamp verdict, the `LedgerWrite` commit, and the faucet row recorded inside the caller's transaction only after a successful commit. Redeem uses its all-or-nothing mode; member-facing adjustments use its partial-credit mode and track the faucet ledger whenever inflation is enabled (trusted adjustments bypass inflation). Callers own the transaction, user/code locks and post-commit event |
+| `Service/LedgerWrite.php` | **The one runtime author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; `rebuildBalances()` recomputes cached balances and the mirror for rebuilds, and `purgeBalance()` drops a deleted member's row. Callers own the transaction and the post-commit event, and every write drops the request cache. Only one-time `Setup` migrations write balances outside it |
+| `Service/InflationMint.php` | **The shared member-mint seam in front of `LedgerWrite`**: owns inflation settings and applicability, the locked balance and daily-faucet allowance reads, the clamp verdict, the `LedgerWrite::commit()` call, and the faucet row recorded inside the caller's transaction only after a successful commit. Redeem uses its all-or-nothing mode; member-facing adjustments use its partial-credit mode and track the faucet ledger whenever inflation is enabled (trusted adjustments bypass inflation). Callers own the transaction, user/code locks and post-commit event |
 | `Service/RequestCache.php` | **The one request-scoped memo**: balance rows, active event rows, the primary currency id, the charge price/unlock-count state and the per-request `ContentCharge` instance. Writes call `invalidate()`; tests call `reset()` |
 | `Service/Ledger.php` | Ledger vocabulary: the one trigger-label map (`label()`, award-only `eventTriggers()`), trigger constants, and stored markers (`NOTE_BACKFILL`, `NOTE_REACTION_PREFIX`) shared by history, alerts, and the prune guard |
 | `Service/AccountStanding.php` | **The one account-standing rule**: four verdicts (earn, receive, send, unlock) over one state table, pure so every money path reads the same decision |
@@ -276,12 +276,14 @@ change fires the `oc_credits_adjust` code event with
 
 ## Conventions for new work
 
-* Never write balances or insert ledger rows outside `Service/LedgerWrite.php`
-  (callers reach it through `Transact::ledgerWrite()`). `Transact::adjust()`,
-  `DemurrageRunner`, `BackfillRunner` and `ContentCharge` mutate balances only
-  through the module. `Transact` still carries the now-unused legacy
-  `applyBalanceDelta` / `allowsResultingBalance` / `trackFaucetMint` helpers
-  until the follow-up cleanup removes them.
+* Never write balances, the primary-currency mirror or insert ledger rows
+  outside `Service/LedgerWrite.php` (callers reach it through
+  `Transact::ledgerWrite()`); only one-time `Setup` migrations are exempt.
+  `Transact::adjust()`, `Transact::transfer()`, `Transact::redeem()`,
+  `ContentCharge`, `DemurrageRunner`, `BackfillRunner` and the balance rebuild
+  all write through the module, and member mints go through the shared
+  `InflationMint` seam on top of it. `scripts/check-balance-writes.sh` enforces
+  the boundary with only `LedgerWrite` and `Setup` allowlisted.
 * Test stubs derive canned service results from the owner's factory (a stub
   subclass may call the protected `result()`), never hand-copy the keys, so a
   new result field flows through one definition.
@@ -298,8 +300,8 @@ change fires the `oc_credits_adjust` code event with
   and `RequestCache::instance()` via `Transact::requestCache()` for read paths.
   It holds balance rows, event rows, the primary currency id, the charge
   price/unlock-count state and the one `ContentCharge` instance. Production
-  writes call `invalidate()` from `LedgerWrite::commit()`/`purgeBalance()`, the
-  legacy adjust/transfer/redeem post-commit paths, the balance rebuild,
+  writes call `invalidate()` from `LedgerWrite::commit()`/`purgeBalance()`/
+  `rebuildBalances()`, the `Transact` adjust/redeem/rebuild post-commit paths,
   `HistoryPrune::run()`, and the admin currency switch, so a new write path
   cannot serve a stale read. `Listener::visitorSetup()`
   calls `RequestCache::reset()` at the request boundary; tests call it between

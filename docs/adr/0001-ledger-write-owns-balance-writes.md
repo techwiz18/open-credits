@@ -22,8 +22,20 @@ audited per movement.
 
 ## Consequences
 
-Cutover is one writer per PR, suite green at each: demurrage burn (done), then
-transfer, charge, redeem, adjust, backfill. Until the last one lands,
-`Transact::applyBalanceDelta()` is still a legal writer and
-`scripts/check-balance-writes.sh` allowlists it. "Never write balances outside
-`LedgerWrite`" is the target of that series, not a fact about the current tree.
+The cutover is complete: `Service/LedgerWrite.php` is the sole runtime author
+of `xf_oc_balance`, the `xf_user.oc_credits` mirror and `xf_oc_transaction`
+rows. Every money path (`Transact::adjust()`, `transfer()`, `redeem()`,
+`ContentCharge::purchase()`, `DemurrageRunner`, `BackfillRunner` and the
+balance rebuild) writes through it, and the legacy `Transact` helpers
+(`applyBalanceDelta()`, `allowsResultingBalance()`, `trackFaucetMint()`) are
+deleted. `scripts/check-balance-writes.sh` allowlists only
+`Service/LedgerWrite.php` and one-time `Setup.php` migrations.
+
+Member mints sit behind `Service/InflationMint.php` on top of the writer: it
+owns inflation settings and applicability, the locked balance and daily-faucet
+reads, the clamp verdict, the `LedgerWrite::commit()` call, and the faucet row
+committed inside the caller's transaction only after a successful commit.
+Redeem uses its all-or-nothing mode; member-facing adjustments use its
+partial-credit mode and track the faucet ledger whenever inflation is enabled,
+while trusted adjustments bypass inflation. Callers keep their own
+transaction, member/code locks and post-commit event, as above.

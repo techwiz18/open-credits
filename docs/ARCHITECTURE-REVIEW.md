@@ -30,7 +30,8 @@ Domain terms per `GLOSSARY.md` (award eligibility vs award limits).
 - Solution: one pure clamp module behind one seam — `credited()` (partial
   math) + `fitsFull()` (redeem all-or-nothing, defined as `credited()` covering
   the amount). `adjust()` delegates bit-identically; `redeem()`'s inline copy
-  is gone; both faucet writes share `trackFaucetMint()`; the marker verdicts
+  is gone; both faucet writes shared one helper (since superseded by
+  `Service/InflationMint`); the marker verdicts
   (`shouldMarkClaimed()`, `allFaucetBound()`) live in the module while the
   writes stay in `Transact` (needs `$db`). `calculateCredit` stays as a BC shim.
 - Product notes (decided, not cleanup): redeem's cap verdict now floors
