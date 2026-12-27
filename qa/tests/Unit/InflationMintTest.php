@@ -215,9 +215,19 @@ class InflationMintTestLedger extends LedgerWrite
     {
     }
 
-    public function commit(array $movement): string
+    public function commit(array $movement, ?array &$applied = null): string
     {
         $this->commits[] = $movement;
+        if ($this->verdict === 'ok') {
+            $applied = [];
+            foreach ($movement['legs'] as $leg) {
+                $applied[] = [
+                    'user_id' => (int)$leg['user_id'],
+                    'amount' => (float)$leg['amount'],
+                    'content_id' => $leg['content_id'] ?? null,
+                ];
+            }
+        }
         return $this->verdict;
     }
 }

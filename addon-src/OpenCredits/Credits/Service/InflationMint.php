@@ -115,9 +115,12 @@ class InflationMint
         $movement['currency_id'] = $currencyId;
         $movement['legs'] = [['user_id' => $userId, 'amount' => $amount]];
         $movement['decimals'] = $decimals;
-        $verdict = $this->ledgerWrite->commit($movement);
+        $applied = null;
+        $verdict = $this->ledgerWrite->commit($movement, $applied);
         if ($verdict === 'ok' && $faucetDayStart > 0) {
-            $this->recordFaucet($userId, $currencyId, $faucetDayStart, $amount);
+            // Track what LedgerWrite actually committed (its quantized leg).
+            $credited = (float)($applied[0]['amount'] ?? $amount);
+            $this->recordFaucet($userId, $currencyId, $faucetDayStart, $credited);
         }
         return $verdict;
     }
