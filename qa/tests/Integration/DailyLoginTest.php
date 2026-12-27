@@ -27,9 +27,6 @@ class DailyLoginTest extends IntegrationTestCase
     protected int $currencyId = 0;
     protected int $eventId = 0;
 
-    /** @var array<string, mixed> */
-    protected array $originalOptions = [];
-
     /** @var int[] Active daily_login events this test suppressed. */
     protected array $suppressedEventIds = [];
 
@@ -52,32 +49,11 @@ class DailyLoginTest extends IntegrationTestCase
         $this->transact = \XF::app()->service('OpenCredits\Credits:Transact');
         $this->currencyId = $this->transact->primaryCurrencyId();
 
-        $options = \XF::app()->options();
-        foreach ([
-            'ocInflationEnabled',
-            'ocInflationBalanceCap',
-            'ocInflationFaucetDaily',
-            'ocInflationDemurrageRate',
-            'ocInflationDemurrageDays',
-            'ocSendEarnAlerts',
-        ] as $key) {
-            $this->originalOptions[$key] = $options->{$key} ?? null;
-        }
-        $options->ocInflationEnabled = true;
-        $options->ocInflationBalanceCap = 0;
-        $options->ocInflationFaucetDaily = 0;
-        $options->ocInflationDemurrageRate = 0;
-        $options->ocInflationDemurrageDays = 7;
-        $options->ocSendEarnAlerts = 0;
+        $this->snapshotEarningOptions();
 
-        $this->removeThrowawayUser();
-        $user = \XF::repository('XF:User')->setupBaseUser();
-        $user->username = self::USERNAME;
-        $user->email = 'octest-daily-' . time() . '@example.invalid';
-        $user->user_group_id = 2;
-        $user->register_date = Transact::dayStart() - 86400;
-        $user->Auth->setPassword(bin2hex(random_bytes(16)));
-        $user->save();
+        $user = $this->createThrowawayUser(self::USERNAME, [
+            'register_date' => Transact::dayStart() - 86400,
+        ]);
         $this->userId = (int)$user->user_id;
         $this->clearMemberRows();
 
@@ -117,15 +93,10 @@ class DailyLoginTest extends IntegrationTestCase
                 $this->db->query("UPDATE xf_oc_event SET active = 1 WHERE event_id IN ({$in})");
             }
             if ($this->transact) {
-                $this->removeThrowawayUser();
+                $this->removeThrowawayUserByName(self::USERNAME);
             }
         }
-        if (isset($this->originalOptions) && $this->originalOptions && \XF::app()) {
-            $options = \XF::app()->options();
-            foreach ($this->originalOptions as $key => $value) {
-                $options->{$key} = $value;
-            }
-        }
+        $this->restoreEarningOptions();
         RequestCache::reset();
     }
 
@@ -157,12 +128,16 @@ class DailyLoginTest extends IntegrationTestCase
     public function testIneligibleMemberPaysNothingAndLeavesNoMarker(string $state, bool $banned): void
     {
         // Direct DB change: the module must read standing from the locked row.
+        $cached = \XF::em()->find('XF:User', $this->userId);
+        $this->assertNotNull($cached);
         $this->db->update(
             'xf_user',
             ['user_state' => $state, 'is_banned' => $banned ? 1 : 0],
             'user_id = ?',
             [$this->userId]
         );
+        $this->assertSame('valid', $cached->user_state, 'The cached entity still reports the stale valid state.');
+        $this->assertFalse((bool)$cached->is_banned, 'The cached entity still reports the stale valid state.');
 
         $this->assertFalse(
             $this->transact->awardDailyLoginIfNeeded($this->userId),
@@ -188,7 +163,10 @@ class DailyLoginTest extends IntegrationTestCase
 
     public function testUnbanningLaterTheSameDayStillAwards(): void
     {
+        $cached = \XF::em()->find('XF:User', $this->userId);
+        $this->assertNotNull($cached);
         $this->db->update('xf_user', ['is_banned' => 1], 'user_id = ?', [$this->userId]);
+        $this->assertFalse((bool)$cached->is_banned, 'The cached entity still reports the stale valid state.');
         $this->assertFalse($this->transact->awardDailyLoginIfNeeded($this->userId));
         $this->assertSame(0, $this->claimCount());
 
@@ -488,28 +466,6 @@ class DailyLoginTest extends IntegrationTestCase
 
     protected function clearMemberRows(): void
     {
-        foreach ([
-            'xf_oc_transaction',
-            'xf_oc_balance',
-            'xf_oc_faucet',
-            'xf_oc_daily_claim',
-            'xf_oc_snapshot',
-        ] as $table) {
-            $this->db->delete($table, 'user_id = ?', [$this->userId]);
-        }
-        $this->db->delete('xf_user_alert', 'alerted_user_id = ?', [$this->userId]);
-        $this->db->delete('xf_user_alert', "content_type = 'user' AND content_id = ?", [$this->userId]);
-    }
-
-    private function removeThrowawayUser(): void
-    {
-        $existing = \XF::em()->findOne('XF:User', ['username' => self::USERNAME]);
-        if ($existing) {
-            try {
-                $existing->delete();
-            } catch (\Throwable $e) {
-                $this->db->delete('xf_user', 'user_id = ?', [(int)$existing->user_id]);
-            }
-        }
+        $this->clearAwardRows($this->userId);
     }
 }

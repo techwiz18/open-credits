@@ -28,9 +28,6 @@ class EarningTest extends IntegrationTestCase
     /** @var int[] Throwaway currencies created by a test. */
     protected array $currencies = [];
 
-    /** @var array<string, mixed> */
-    protected array $originalOptions = [];
-
     protected function setUp(): void
     {
         parent::setUp();
@@ -44,32 +41,10 @@ class EarningTest extends IntegrationTestCase
         $this->transact = \XF::app()->service('OpenCredits\Credits:Transact');
         $this->currencyId = $this->transact->primaryCurrencyId();
 
-        $options = \XF::app()->options();
-        foreach ([
-            'ocInflationEnabled',
-            'ocInflationBalanceCap',
-            'ocInflationFaucetDaily',
-            'ocInflationDemurrageRate',
-            'ocInflationDemurrageDays',
-            'ocSendEarnAlerts',
-        ] as $key) {
-            $this->originalOptions[$key] = $options->{$key} ?? null;
-        }
-        $options->ocInflationEnabled = true;
-        $options->ocInflationBalanceCap = 0;
-        $options->ocInflationFaucetDaily = 0;
-        $options->ocInflationDemurrageRate = 0;
-        $options->ocInflationDemurrageDays = 7;
-        $options->ocSendEarnAlerts = 0;
+        $this->snapshotEarningOptions();
 
         $this->deleteTriggerEvents();
-        $this->removeThrowawayUser();
-        $user = \XF::repository('XF:User')->setupBaseUser();
-        $user->username = 'octest_earn';
-        $user->email = 'octest-earn-' . time() . '@example.invalid';
-        $user->user_group_id = 2;
-        $user->Auth->setPassword(bin2hex(random_bytes(16)));
-        $user->save();
+        $user = $this->createThrowawayUser('octest_earn');
         $this->userId = (int)$user->user_id;
 
         // Creating the member fires its own register award; clear it so each
@@ -99,11 +74,8 @@ class EarningTest extends IntegrationTestCase
             $this->currencies = [];
             \XF::em()->clearEntityCache();
         }
-        $options = \XF::app()->options();
-        foreach ($this->originalOptions as $key => $value) {
-            $options->{$key} = $value;
-        }
-        $this->removeThrowawayUser();
+        $this->restoreEarningOptions();
+        $this->removeThrowawayUserByName('octest_earn');
         RequestCache::reset();
     }
 
@@ -111,7 +83,12 @@ class EarningTest extends IntegrationTestCase
     {
         // A direct DB change leaves the request's identity-map User entity
         // stale; the award path must still see the locked row's state.
+        $cached = \XF::em()->find('XF:User', $this->userId);
+        $this->assertNotNull($cached);
+        $this->assertSame('valid', $cached->user_state);
+        $this->assertFalse((bool)$cached->is_banned);
         $this->db->update('xf_user', ['is_banned' => 1], 'user_id = ?', [$this->userId]);
+        $this->assertFalse((bool)$cached->is_banned, 'The cached entity still reports the stale valid state.');
 
         $this->assertFalse(
             $this->transact->awardByTrigger(self::TRIGGER, $this->userId),
@@ -208,6 +185,41 @@ class EarningTest extends IntegrationTestCase
             0.0001
         );
         $this->assertSame(1, $this->awardRowCount());
+    }
+
+    public function testDailyCapCountsOnlyTodayAndExcludesBackfillRows(): void
+    {
+        $this->updateEvent(['max_per_day' => 1]);
+        $dayStart = Transact::dayStart();
+        foreach ([
+            ['note' => Ledger::NOTE_BACKFILL, 'log_date' => $dayStart],
+            ['note' => '', 'log_date' => $dayStart - 1],
+        ] as $row) {
+            $this->db->insert('xf_oc_transaction', [
+                'user_id' => $this->userId,
+                'currency_id' => $this->currencyId,
+                'amount' => '10.00',
+                'trigger' => self::TRIGGER,
+                'content_id' => 0,
+                'content_type' => '',
+                'log_date' => $row['log_date'],
+                'note' => $row['note'],
+            ]);
+        }
+
+        $this->assertTrue(
+            $this->transact->award(new EarningContext(self::TRIGGER, $this->userId)),
+            'Old-day and backfill rows must not consume the daily cap.'
+        );
+        $this->assertFalse(
+            $this->transact->awardByTrigger(self::TRIGGER, $this->userId),
+            'The same-day award still consumes the cap.'
+        );
+        $this->assertEqualsWithDelta(
+            10.0,
+            $this->transact->getBalance($this->userId, $this->currencyId),
+            0.0001
+        );
     }
 
     public function testDedupeKeyPaysOnceAcrossBothEntryPoints(): void
@@ -418,15 +430,7 @@ class EarningTest extends IntegrationTestCase
 
     protected function clearMemberRows(): void
     {
-        $this->db->query('DELETE FROM xf_oc_transaction WHERE user_id = ?', [$this->userId]);
-        $this->db->query('DELETE FROM xf_oc_faucet WHERE user_id = ?', [$this->userId]);
-        $this->db->query('DELETE FROM xf_oc_balance WHERE user_id = ?', [$this->userId]);
-        $this->db->query('DELETE FROM xf_oc_daily_claim WHERE user_id = ?', [$this->userId]);
-        $this->db->query('DELETE FROM xf_user_alert WHERE alerted_user_id = ?', [$this->userId]);
-        $this->db->query(
-            "DELETE FROM xf_user_alert WHERE content_type = 'user' AND content_id = ?",
-            [$this->userId]
-        );
+        $this->clearAwardRows($this->userId);
     }
 
     protected function deleteTriggerEvents(): void
@@ -454,13 +458,5 @@ class EarningTest extends IntegrationTestCase
         \XF::em()->clearEntityCache();
 
         return $currencyId;
-    }
-
-    private function removeThrowawayUser(): void
-    {
-        $existing = \XF::em()->findOne('XF:User', ['username' => 'octest_earn']);
-        if ($existing) {
-            $existing->delete();
-        }
     }
 }

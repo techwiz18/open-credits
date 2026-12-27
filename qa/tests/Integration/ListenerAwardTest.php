@@ -34,9 +34,6 @@ class ListenerAwardTest extends IntegrationTestCase
     protected int $authorId = 0;
     protected int $reactorId = 0;
 
-    /** @var array<string, mixed> */
-    protected array $originalOptions = [];
-
     /** @var array<int, mixed> Original forum_ids keyed by event_id. */
     protected array $eventSnapshots = [];
 
@@ -62,23 +59,7 @@ class ListenerAwardTest extends IntegrationTestCase
         $this->transact = \XF::app()->service('OpenCredits\Credits:Transact');
         $this->currencyId = $this->transact->primaryCurrencyId();
 
-        $options = \XF::app()->options();
-        foreach ([
-            'ocInflationEnabled',
-            'ocInflationBalanceCap',
-            'ocInflationFaucetDaily',
-            'ocInflationDemurrageRate',
-            'ocInflationDemurrageDays',
-            'ocSendEarnAlerts',
-        ] as $key) {
-            $this->originalOptions[$key] = $options->{$key} ?? null;
-        }
-        $options->ocInflationEnabled = true;
-        $options->ocInflationBalanceCap = 0;
-        $options->ocInflationFaucetDaily = 0;
-        $options->ocInflationDemurrageRate = 0;
-        $options->ocInflationDemurrageDays = 7;
-        $options->ocSendEarnAlerts = 0;
+        $this->snapshotEarningOptions();
 
         $forum = \XF::finder('XF:Forum')->order('node_id')->fetchOne();
         if (!$forum) {
@@ -136,10 +117,7 @@ class ListenerAwardTest extends IntegrationTestCase
             $this->eventSnapshots = [];
         }
 
-        $options = \XF::app()->options();
-        foreach ($this->originalOptions as $key => $value) {
-            $options->{$key} = $value;
-        }
+        $this->restoreEarningOptions();
         RequestCache::reset();
     }
 
@@ -176,6 +154,40 @@ class ListenerAwardTest extends IntegrationTestCase
 
         $this->assertEqualsWithDelta(5.0, $this->balanceOf($this->authorId), 0.0001);
         $this->assertSame(1, $this->ledgerCount($this->authorId, Ledger::TRIGGER_THREAD));
+    }
+
+    public function testHidingContentDoesNotAwardAndReapprovalStaysDeduped(): void
+    {
+        $thread = $this->createThread('OC listener test rehidden thread');
+        $this->assertSame(1, $this->ledgerCount($this->authorId, Ledger::TRIGGER_THREAD));
+
+        $thread->discussion_state = 'moderated';
+        $thread->save();
+        $this->assertEqualsWithDelta(5.0, $this->balanceOf($this->authorId), 0.0001);
+        $this->assertSame(1, $this->ledgerCount($this->authorId, Ledger::TRIGGER_THREAD));
+
+        $thread->discussion_state = 'visible';
+        $thread->save();
+        $this->assertEqualsWithDelta(5.0, $this->balanceOf($this->authorId), 0.0001);
+        $this->assertSame(1, $this->ledgerCount($this->authorId, Ledger::TRIGGER_THREAD));
+
+        $reply = $this->createReply($thread, 'visible');
+        $contentFilter = [
+            $this->authorId,
+            Ledger::TRIGGER_POST,
+            'post',
+            (int)$reply->post_id,
+        ];
+        $this->assertSame(1, $this->ledgerCountForContent(...$contentFilter));
+
+        $reply->message_state = 'moderated';
+        $reply->save();
+        $this->assertSame(1, $this->ledgerCountForContent(...$contentFilter));
+
+        $reply->message_state = 'visible';
+        $reply->save();
+        $this->assertSame(1, $this->ledgerCountForContent(...$contentFilter));
+        $this->assertEqualsWithDelta(6.0, $this->balanceOf($this->authorId), 0.0001);
     }
 
     public function testThreadAwardUsesTheThreadNodeForForumScope(): void
@@ -363,19 +375,10 @@ class ListenerAwardTest extends IntegrationTestCase
 
     protected function createUser(string $username, string $state = 'valid', bool $banned = false): User
     {
-        $existing = \XF::em()->findOne('XF:User', ['username' => $username]);
-        if ($existing) {
-            $this->deleteUser((int)$existing->user_id);
-        }
-        $user = \XF::repository('XF:User')->setupBaseUser();
-        $user->username = $username;
-        $user->email = $username . '-' . bin2hex(random_bytes(4)) . '@example.invalid';
-        $user->user_group_id = 2;
-        $user->user_state = $state;
-        $user->is_banned = $banned ? 1 : 0;
-        $user->Auth->setPassword(bin2hex(random_bytes(16)));
-        $user->save();
-
+        $user = $this->createThrowawayUser($username, [
+            'user_state' => $state,
+            'is_banned' => $banned ? 1 : 0,
+        ]);
         $this->testUserIds[] = (int)$user->user_id;
         return $user;
     }
@@ -474,33 +477,9 @@ class ListenerAwardTest extends IntegrationTestCase
         );
     }
 
-    protected function clearAwardRows(int $userId): void
-    {
-        foreach ([
-            'xf_oc_transaction',
-            'xf_oc_balance',
-            'xf_oc_faucet',
-            'xf_oc_daily_claim',
-            'xf_oc_snapshot',
-        ] as $table) {
-            $this->db->delete($table, 'user_id = ?', [$userId]);
-        }
-        $this->db->delete('xf_user_alert', 'alerted_user_id = ?', [$userId]);
-        $this->db->delete('xf_user_alert', "content_type = 'user' AND content_id = ?", [$userId]);
-        RequestCache::reset();
-    }
-
     protected function deleteUser(int $userId): void
     {
-        $this->clearAwardRows($userId);
-        $this->db->delete('xf_approval_queue', "content_type = 'user' AND content_id = ?", [$userId]);
-        $this->db->delete('xf_user_reject', 'user_id = ?', [$userId]);
-        $this->db->delete('xf_oc_charge', 'user_id = ? OR author_user_id = ?', [$userId, $userId]);
-
-        $user = \XF::em()->find('XF:User', $userId);
-        if ($user && $user->exists()) {
-            $user->delete();
-        }
+        $this->deleteMemberUser($userId);
     }
 
     /**
@@ -509,10 +488,7 @@ class ListenerAwardTest extends IntegrationTestCase
     protected function removeTestUsers(array $usernames): void
     {
         foreach ($usernames as $username) {
-            $existing = \XF::em()->findOne('XF:User', ['username' => $username]);
-            if ($existing) {
-                $this->deleteUser((int)$existing->user_id);
-            }
+            $this->removeThrowawayUserByName($username);
         }
     }
 

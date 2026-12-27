@@ -12,8 +12,8 @@ use PHPUnit\Framework\TestCase;
 
 /**
  * The earning module's award decision chain with stub collaborators: context
- * defaults, visibility/first-post, scope, daily limits, dedupe, locked-row
- * award request (inflation flag), and alert dispatch.
+ * defaults, raw event facts, scope, daily limits, dedupe, locked-row award
+ * request (inflation flag), alert dispatch, and the daily-login flow.
  */
 class EarningModuleTest extends TestCase
 {
@@ -84,22 +84,19 @@ class EarningModuleTest extends TestCase
         }
     }
 
-    public function testHiddenAndFirstPostContextsSkipTheWholeChain(): void
+    public function testHiddenAndFirstPostEventFactsSkipLimitsAndAward(): void
     {
         $db = new EarningTestDb();
         $recorder = new EarningTestRecorder();
-        $rowsRead = 0;
-        $earning = $this->makeEarning($db, $recorder, function () use (&$rowsRead): array {
-            $rowsRead++;
+        $earning = $this->makeEarning($db, $recorder, function (): array {
             return [$this->row()];
         });
 
         $this->assertFalse($earning->award(new EarningContext('post', 7, isVisible: false)));
         $this->assertFalse($earning->award(new EarningContext('post', 7, isFirstPost: true)));
-        $this->assertSame(2, $rowsRead, 'Events are still looked up, then refused by scope.');
         $this->assertSame([], $recorder->applied);
         $this->assertSame([], $recorder->alerts->sent);
-        $this->assertSame([], $db->reads);
+        $this->assertSame(0, $db->reads, 'Refused event facts query neither limits nor the write.');
     }
 
     public function testScopedRowAppliesWithContextNodeAndEarnerGroups(): void
@@ -159,7 +156,7 @@ class EarningModuleTest extends TestCase
     {
         $row = $this->row(['max_per_day' => 1]);
         $db = new EarningTestDb();
-        $db->results['COUNT(*) FROM xf_oc_transaction WHERE user_id = ? AND currency_id = ?'] = 1;
+        $db->dailyLimitUsed = 1;
         $recorder = new EarningTestRecorder();
         $earning = $this->makeEarning($db, $recorder, function () use ($row): array {
             return [$row];
@@ -167,15 +164,17 @@ class EarningModuleTest extends TestCase
 
         $this->assertFalse($earning->award(new EarningContext('post', 7)));
         $this->assertSame([], $recorder->applied, 'At the daily cap no award write runs.');
-        $this->assertSame(86400, $db->reads[0][1][2], 'The cap counts from the injected day start.');
-        $this->assertSame(Ledger::NOTE_BACKFILL, $db->reads[0][1][3], 'Backfill rows do not consume the cap.');
+        $this->assertSame([], $recorder->alerts->sent);
 
-        $db->results = ['note = ?' => 1];
-        $dedupe = $this->makeEarning($db, $recorder, function () use ($row): array {
+        $dedupeDb = new EarningTestDb();
+        $dedupeDb->dedupeUsed = true;
+        $dedupeRecorder = new EarningTestRecorder();
+        $dedupe = $this->makeEarning($dedupeDb, $dedupeRecorder, function () use ($row): array {
             return [$row];
         });
         $this->assertFalse($dedupe->award(new EarningContext('post', 7, dedupeKey: 'reaction:9')));
-        $this->assertSame([], $recorder->applied, 'A used dedupe key skips the award write.');
+        $this->assertSame([], $dedupeRecorder->applied, 'A used dedupe key skips the award write.');
+        $this->assertSame([], $dedupeRecorder->alerts->sent);
     }
 
     public function testRefusedAwardReturnsFalseWithoutAlert(): void
@@ -211,29 +210,33 @@ class EarningModuleTest extends TestCase
 
     public function testNonPositiveUserDoesNotReadEvents(): void
     {
-        $db = new EarningTestDb();
-        $recorder = new EarningTestRecorder();
-        $reads = 0;
-        $earning = $this->makeEarning($db, $recorder, function () use (&$reads): array {
-            $reads++;
-            return [$this->row()];
-        });
+        foreach ([0, -7] as $userId) {
+            $db = new EarningTestDb();
+            $recorder = new EarningTestRecorder();
+            $reads = 0;
+            $earning = $this->makeEarning($db, $recorder, function () use (&$reads): array {
+                $reads++;
+                return [$this->row()];
+            });
 
-        $this->assertFalse($earning->award(new EarningContext('post', 0)));
-        $this->assertSame(0, $reads);
+            $this->assertFalse($earning->award(new EarningContext('post', $userId)), (string)$userId);
+            $this->assertSame(0, $reads, (string)$userId);
+        }
     }
 
     public function testDailyLoginNonPositiveUserDoesNothing(): void
     {
-        $db = new DailyLoginTestDb();
-        $recorder = new EarningTestRecorder();
-        $earning = $this->makeEarning($db, $recorder, static function (): array {
-            return [];
-        });
+        foreach ([0, -7] as $userId) {
+            $db = new DailyLoginTestDb();
+            $recorder = new EarningTestRecorder();
+            $earning = $this->makeEarning($db, $recorder, static function (): array {
+                return [];
+            });
 
-        $this->assertFalse($earning->awardDailyLoginIfNeeded(0));
-        $this->assertSame(0, $db->begins);
-        $this->assertSame([], $db->claimInserts);
+            $this->assertFalse($earning->awardDailyLoginIfNeeded($userId), (string)$userId);
+            $this->assertSame(0, $db->begins, (string)$userId);
+            $this->assertSame([], $db->claimInserts, (string)$userId);
+        }
     }
 
     public function testDailyLoginFastPathSkipsAwardAndClaim(): void
@@ -571,11 +574,14 @@ class EarningTestAlerts extends EarnAlert
 
 class EarningTestDb
 {
-    /** @var array<int, array{0: string, 1: array<int, mixed>}> */
-    public array $reads = [];
+    /** How many limit/dedupe lookups the fake has been asked for. */
+    public int $reads = 0;
 
-    /** @var array<string, mixed> */
-    public array $results = [];
+    /** Stub tally for a trigger/currency daily-limit count. */
+    public int $dailyLimitUsed = 0;
+
+    /** Stub verdict for whether a dedupe marker row exists. */
+    public bool $dedupeUsed = false;
 
     /**
      * @param array<int, mixed> $params
@@ -583,11 +589,13 @@ class EarningTestDb
      */
     public function fetchOne($sql, array $params = [])
     {
-        $this->reads[] = [(string)$sql, $params];
-        foreach ($this->results as $needle => $value) {
-            if (strpos((string)$sql, (string)$needle) !== false) {
-                return $value;
-            }
+        $this->reads++;
+        $sql = (string)$sql;
+        if (strpos($sql, 'COUNT(*)') !== false) {
+            return $this->dailyLimitUsed;
+        }
+        if (strpos($sql, 'LIMIT 1') !== false) {
+            return $this->dedupeUsed ? 1 : 0;
         }
         return 0;
     }

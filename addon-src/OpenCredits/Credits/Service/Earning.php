@@ -94,12 +94,12 @@ class Earning
         if (!$rows) {
             return false;
         }
-        if (!$this->isEventEligible($context)) {
+        if (!$this->passesEventFacts($context)) {
             return false;
         }
 
         $groupIds = $context->userGroupIds;
-        if ($groupIds === [] && $this->needsGroups($rows)) {
+        if ($groupIds === [] && AwardScope::needsGroupContext($rows)) {
             $groupIds = $this->loadEarnerGroupIds($userId);
         }
 
@@ -112,8 +112,7 @@ class Earning
                 $context->nodeId,
                 $groupIds,
                 $context->isVisible,
-                $context->isFirstPost,
-                true
+                $context->isFirstPost
             )) {
                 continue;
             }
@@ -188,18 +187,7 @@ class Earning
         }
         $db = $this->db;
         $start = call_user_func($this->dayStart);
-        $already = (int)$db->fetchOne(
-            'SELECT COUNT(*) FROM xf_oc_transaction WHERE user_id = ? AND `trigger` = ? AND log_date >= ?',
-            [$userId, Ledger::TRIGGER_DAILY_LOGIN, $start]
-        );
-        if ($already > 0) {
-            return false;
-        }
-        $claimed = (int)$db->fetchOne(
-            'SELECT COUNT(*) FROM xf_oc_daily_claim WHERE user_id = ? AND day_start = ?',
-            [$userId, $start]
-        );
-        if ($claimed > 0) {
+        if ($this->alreadyHandledToday($userId, $start)) {
             return false;
         }
         $db->beginTransaction();
@@ -218,19 +206,7 @@ class Earning
                 $db->commit();
                 return false;
             }
-            $recheck = (int)$db->fetchOne(
-                'SELECT COUNT(*) FROM xf_oc_transaction WHERE user_id = ? AND `trigger` = ? AND log_date >= ?',
-                [$userId, Ledger::TRIGGER_DAILY_LOGIN, $start]
-            );
-            if ($recheck > 0) {
-                $db->commit();
-                return false;
-            }
-            $recheckClaim = (int)$db->fetchOne(
-                'SELECT COUNT(*) FROM xf_oc_daily_claim WHERE user_id = ? AND day_start = ?',
-                [$userId, $start]
-            );
-            if ($recheckClaim > 0) {
+            if ($this->alreadyHandledToday($userId, $start)) {
                 $db->commit();
                 return false;
             }
@@ -241,8 +217,7 @@ class Earning
             ));
             $mark = InflationClamp::shouldMarkClaimed(
                 $awarded,
-                $this->hasActiveEvents(Ledger::TRIGGER_DAILY_LOGIN),
-                true
+                $this->hasActiveEvents(Ledger::TRIGGER_DAILY_LOGIN)
             );
             if ($mark) {
                 // Only faucet-bound clamps mark the day: faucet exhaustion
@@ -264,6 +239,28 @@ class Earning
             $db->rollBack();
             throw $e;
         }
+    }
+
+    /**
+     * Whether today's daily_login ledger row or claim marker already exists.
+     * Used both for the lock-free fast path and the in-lock recheck.
+     *
+     * @phpstan-impure The in-lock call must see rows written after the fast path.
+     */
+    protected function alreadyHandledToday(int $userId, int $start): bool
+    {
+        $already = (int)$this->db->fetchOne(
+            'SELECT COUNT(*) FROM xf_oc_transaction WHERE user_id = ? AND `trigger` = ? AND log_date >= ?',
+            [$userId, Ledger::TRIGGER_DAILY_LOGIN, $start]
+        );
+        if ($already > 0) {
+            return true;
+        }
+        $claimed = (int)$this->db->fetchOne(
+            'SELECT COUNT(*) FROM xf_oc_daily_claim WHERE user_id = ? AND day_start = ?',
+            [$userId, $start]
+        );
+        return $claimed > 0;
     }
 
     /**
@@ -317,7 +314,7 @@ class Earning
      * award; updates award only for a thread/post becoming visible, since
      * re-saving visible content or editing another entity must not pay again.
      */
-    protected function isEventEligible(EarningContext $context): bool
+    protected function passesEventFacts(EarningContext $context): bool
     {
         if (!$context->isVisible || !$context->isCounted || $context->isSelfReaction) {
             return false;
@@ -327,26 +324,6 @@ class Earning
                 && in_array($context->trigger, [Ledger::TRIGGER_THREAD, Ledger::TRIGGER_POST], true);
         }
         return true;
-    }
-
-    /**
-     * Whether any event row carries a usergroup restriction, so the earner's
-     * groups need loading.
-     *
-     * @param array<int, array<string, mixed>> $rows
-     */
-    protected function needsGroups(array $rows): bool
-    {
-        foreach ($rows as $row) {
-            $rawGroups = $row['usergroup_ids'] ?? null;
-            if (is_string($rawGroups)
-                ? ($rawGroups !== '' && $rawGroups !== '[]' && $rawGroups !== 'null')
-                : !empty($rawGroups)
-            ) {
-                return true;
-            }
-        }
-        return false;
     }
 
     protected function dedupeKeyUsed(

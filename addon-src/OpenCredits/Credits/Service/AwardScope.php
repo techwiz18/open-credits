@@ -7,8 +7,9 @@ use OpenCredits\Credits\Entity\CreditEvent;
 /**
  * Single award-eligibility verdict shared by the live award path
  * (Service/Earning) and the historical backfill (BackfillRunner). Pure:
- * facts in, bool out — no entities, no DB. Award limits (daily caps,
- * dedupe keys, faucet) live elsewhere.
+ * facts in, bool out — no entities, no DB. Account standing is applied by
+ * callers (the locked-row award write live, countEligible() for backfill);
+ * award limits (daily caps, dedupe keys, faucet) live elsewhere.
  */
 class AwardScope
 {
@@ -17,12 +18,8 @@ class AwardScope
         int $nodeId,
         array $memberGroupIds,
         bool $isVisible,
-        bool $isFirstPost,
-        bool $canParticipate
+        bool $isFirstPost
     ): bool {
-        if (!$canParticipate) {
-            return false;
-        }
         if (!$isVisible) {
             return false;
         }
@@ -54,16 +51,15 @@ class AwardScope
                 [(int)($row['user_group_id'] ?? 0)],
                 CreditEvent::decodeIdList($row['secondary_group_ids'] ?? null)
             );
-            if (!self::eligible(
+            if (!AccountStanding::canEarn(
+                (string)($row['user_state'] ?? ''),
+                !empty($row['is_banned'])
+            ) || !self::eligible(
                 $eventRow,
                 (int)($row['node_id'] ?? 0),
                 $groups,
                 (string)($row['content_state'] ?? '') === 'visible',
-                $isPost && (int)($row['position'] ?? 0) === 0,
-                AccountStanding::canEarn(
-                    (string)($row['user_state'] ?? ''),
-                    !empty($row['is_banned'])
-                )
+                $isPost && (int)($row['position'] ?? 0) === 0
             )) {
                 continue;
             }
@@ -88,6 +84,23 @@ class AwardScope
     {
         foreach ($eventRows as $eventRow) {
             if (self::scopeFor($eventRow)['forumIds']) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether any of the given event rows scopes awards to usergroups, so
+     * the caller knows it must load the earner's group ids. Read through
+     * scopeFor(), the same seam eligible() uses.
+     *
+     * @param array<int,array<string,mixed>> $eventRows
+     */
+    public static function needsGroupContext(array $eventRows): bool
+    {
+        foreach ($eventRows as $eventRow) {
+            if (self::scopeFor($eventRow)['groupIds']) {
                 return true;
             }
         }

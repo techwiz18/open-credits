@@ -118,11 +118,14 @@ their alert through the same `EarnAlert` owner with explicit amount, currency,
 sender and reason facts. Account standing is checked on the same locked
 `xf_user` row as that movement; privileged `adjust()` remains ungated.
 Amounts are quantized to each currency's decimals before any check; dust that
-rounds to zero is refused. Reaction awards carry a per-reactor dedupe key, so
-un-react/re-react cycles pay once per reactor per content. Threads/replies
+rounds to zero is refused. Reaction events map a per-reactor dedupe key into
+the context, which `Earning` enforces, so un-react/re-react cycles pay once per
+reactor per content. Threads/replies
 created under moderation award on the visible transition. Events may carry
 forum/usergroup restrictions (`xf_oc_event.forum_ids`, `usergroup_ids`);
 forum scoping applies to thread/post content, group scoping to all earn paths.
+Each event row's scope is decoded once by `AwardScope::scopeFor()` for both the
+live award and backfill.
 Transfers floor at zero and never overdraw; `adjust()` obeys the currency's
 `allow_negative` policy (below). Daily login follows the same module:
 `Earning::awardDailyLoginIfNeeded()` checks standing and registration day
@@ -178,7 +181,7 @@ change fires the `oc_credits_adjust` code event with
   thanks to the user-row lock.
 * Inflation control is primary-currency only and off by default. A balance cap
   and a daily faucet **amount** clamp member mints (earnings through
-  `awardByTrigger`, redemptions) to the headroom / remaining allowance; the
+  `Earning`/`award()`, redemptions) to the headroom / remaining allowance; the
   headroom is floored to the currency's smallest unit so legacy sub-unit
   balances cannot round their way over the cap. The faucet is tracked in
   `xf_oc_faucet`, never derived from event rows. Member mints go through the
@@ -327,9 +330,11 @@ change fires the `oc_credits_adjust` code event with
   `Earning`; `Listener::visitorSetup()` only checks a logged-in member and
   delegates through `Transact::awardDailyLoginIfNeeded()`. No caller passes
   hardcoded scope booleans. `AwardScope` and `InflationClamp` stay internal
-  seams shared with backfill and redemption. Award standing is enforced on the
-  locked user row by the shared award write; privileged `Transact::adjust()`
-  keeps its ungated default.
+  seams shared with backfill and redemption; `AwardScope::eligible()` decides
+  scope, visibility and first-post only, with account standing applied by
+  callers (the shared award write live, `countEligible()` for backfill). Award
+  standing is enforced on the locked user row by the shared award write;
+  privileged `Transact::adjust()` keeps its ungated default.
 * Earn-alert payload construction and sending live only in `Service/EarnAlert`;
   both `Earning` (flagged awards) and `Transact::transfer()` pass explicit
   amount, currency metadata, trigger/reason and sender facts. No caller builds
@@ -358,9 +363,12 @@ change fires the `oc_credits_adjust` code event with
   one place: `CreditEvent::decodeIdList()`. Do not add local copies.
 * Forum-node context is asked of `AwardScope::needsNodeContext()` over
   `Transact::eventRowsForTrigger()`'s cached rows; the listener never queries
-  the event table or string-tests `forum_ids` for it.
+  the event table or string-tests `forum_ids` for it. Usergroup context is
+  asked the same way through `AwardScope::needsGroupContext()`, so `Earning`
+  never parses `usergroup_ids` itself.
 * New triggers must be unique per (trigger, currency) while active — the admin
-  save refuses duplicates because `awardByTrigger()` pays every active row.
+  save refuses duplicates because `Earning::award()` (and its
+  `awardByTrigger()` delegate) pays every active row.
 * Trigger names, display labels, and the ledger marker strings live in
   `Service/Ledger.php` only. History, admin lists, alerts, and prune read it;
   unknown triggers humanise through `Ledger::label()`.

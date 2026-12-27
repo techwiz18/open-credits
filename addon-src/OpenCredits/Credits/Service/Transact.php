@@ -176,8 +176,8 @@ class Transact extends AbstractService
 
     /**
      * The earning module. Owns award eligibility (scope, visibility,
-     * first-post), daily limits, dedupe, locked-row standing, clamp and alert
-     * dispatch; the award write shares the privileged adjust transaction.
+     * first-post), daily limits, dedupe, clamp and alert dispatch; the award
+     * write shares the privileged adjust writer with locked-row standing on.
      */
     public function earning(): Earning
     {
@@ -420,15 +420,15 @@ class Transact extends AbstractService
             $this->fireAdjustEvent([$fromUserId, $currencyId, -$amount, Ledger::TRIGGER_TRANSFER, $toUserId]);
             $this->fireAdjustEvent([$toUserId, $currencyId, $amount, Ledger::TRIGGER_TRANSFER, $fromUserId]);
             $sender = $this->app->em()->find('XF:User', $fromUserId);
-            $currency = $this->app->em()->find('OpenCredits\Credits:Currency', $currencyId);
+            $currency = $this->currencyAlertFacts($currencyId);
             $this->earnAlert()->send(
                 userId: $toUserId,
                 amount: $amount,
                 currencyId: $currencyId,
-                currencyTitle: $currency ? (string)$currency->title : 'Credits',
-                prefix: $currency ? (string)$currency->prefix : '',
-                suffix: $currency ? (string)$currency->suffix : '',
-                decimals: $currency ? (int)$currency->decimals : 2,
+                currencyTitle: $currency['currencyTitle'],
+                prefix: $currency['prefix'],
+                suffix: $currency['suffix'],
+                decimals: $currency['decimals'],
                 trigger: Ledger::TRIGGER_TRANSFER,
                 sender: $sender ?: null,
                 reason: 'Transfer from ' . ($sender ? $sender->username : 'a member')
@@ -438,6 +438,31 @@ class Transact extends AbstractService
             $db->rollBack();
             throw $e;
         }
+    }
+
+    /**
+     * Currency metadata for an earn alert, with the same defaults when the
+     * currency entity cannot be loaded.
+     *
+     * @return array{currencyTitle: string, prefix: string, suffix: string, decimals: int}
+     */
+    protected function currencyAlertFacts(int $currencyId): array
+    {
+        $currency = $this->app->em()->find('OpenCredits\Credits:Currency', $currencyId);
+        if (!$currency) {
+            return [
+                'currencyTitle' => 'Credits',
+                'prefix' => '',
+                'suffix' => '',
+                'decimals' => 2,
+            ];
+        }
+        return [
+            'currencyTitle' => (string)$currency->title,
+            'prefix' => (string)$currency->prefix,
+            'suffix' => (string)$currency->suffix,
+            'decimals' => (int)$currency->decimals,
+        ];
     }
 
     /**
