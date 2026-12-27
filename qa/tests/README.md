@@ -46,9 +46,10 @@ coverage.
 `php -l` and the unit suite both pass undefined variables silently (PHP
 warns; the expression evaluates as intended), so phpstan covers `Service/`
 plus `tests/Unit`. XF parents are analysis-only doubles:
-`tests/bootstrap.php` owns them (it must stay the single definition —
-a second static copy shadows the runtime one and blinds the analysis) and
-`tests/phpstan-bootstrap.php` adds the `XF` facade. Run:
+`tests/bootstrap.php` owns them, including the `XF` facade (it must stay the
+single definition — a second static copy shadows the runtime one and blinds
+the analysis), and `tests/phpstan-bootstrap.php` adds the `XF\Entity\User`
+analysis double. Run:
 
 ```bash
 ./scripts/dev.sh test stan
@@ -93,10 +94,11 @@ Covered today:
   deletes (a `user_id = 0` row is neither previewed nor pruned). It writes only
   under a throwaway member (the rebuild only counts live members, so synthetic
   ids would never rebuild).
-- `ChargeTest` — the `[charge]` service (#5): funds move reader → author, a
-  repeat charge (including a changed price) is a no-op, overdrafts are refused,
-  and self-charges are free. It uses two real members (the service locks user
-  rows) plus a synthetic content id.
+- `ChargeTest` — the `[charge]` service (#5): funds move reader → author, one
+  purchase writes exactly two ledger legs, a repeat charge (including a changed
+  price) is a no-op, overdrafts and inactive currencies are refused without
+  writing rows, and self-charges are free. It uses two real members (the service
+  locks user rows) plus a synthetic content id.
 - `ChargeAmountsTest` — the unlock endpoint's parser-based price extractor:
   malformed tags, casing, `[code]`/`[code=rich]`, `[plain]` contents, and
   `maxAmount` picking the highest valid block.

@@ -5,6 +5,10 @@ declare(strict_types=1);
 namespace OpenCredits\Credits\Tests\Unit;
 
 use OpenCredits\Credits\Service\ContentCharge;
+use OpenCredits\Credits\Service\Ledger;
+use OpenCredits\Credits\Service\LedgerWrite;
+use OpenCredits\Credits\Service\RequestCache;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -15,6 +19,16 @@ use PHPUnit\Framework\TestCase;
  */
 class ContentChargeTest extends TestCase
 {
+    protected function setUp(): void
+    {
+        \XF::$time = 1700000000;
+    }
+
+    protected function tearDown(): void
+    {
+        \XF::$time = 0;
+    }
+
     public function testHighestValidBlockWins(): void
     {
         $this->assertSame(50.0, ContentCharge::priceOf(['5', '50', '2.50'], 2));
@@ -68,9 +82,14 @@ class ContentChargeTest extends TestCase
                 return null;
             }
         };
-        $charge = new ContentCharge($db, function (): void {
-        }, function (): void {
-        });
+        $charge = new ContentCharge(
+            $db,
+            new LedgerWrite($db, static function (): int {
+                return 1;
+            }, RequestCache::instance()),
+            function (): void {
+            }
+        );
 
         $content = new class {
             public $user_id = 2;
@@ -125,5 +144,258 @@ class ContentChargeTest extends TestCase
         };
         $this->assertSame('locked', $charge->access($otherContent, $visitor));
         $this->assertSame(3, $db->reads, 'A different content reads the database');
+    }
+
+    public function testPurchaseCommitsOneTwoLegMovementAndChargeRow(): void
+    {
+        $db = new PurchaseDbStub(PurchaseDbStub::validUsers());
+        $ledger = new LedgerWriteSpy($db, 'ok');
+        $events = [];
+        $charge = new ContentCharge($db, $ledger, static function (...$args) use (&$events): void {
+            $events[] = $args;
+        });
+
+        $status = $charge->purchase(1, 2, 3, 12.5, 'post', 10);
+
+        $this->assertSame('ok', $status);
+        $this->assertCount(1, $ledger->movements);
+        $movement = $ledger->movements[0];
+        $this->assertSame(3, $movement['currency_id']);
+        $this->assertSame(Ledger::TRIGGER_CHARGE, $movement['trigger']);
+        $this->assertSame('post', $movement['content_type']);
+        $this->assertSame(10, $movement['content_id']);
+        $this->assertSame('Charge: post #10', $movement['note']);
+        $this->assertSame(1700000000, $movement['log_date']);
+        $this->assertSame('never', $movement['overdraft']);
+        $this->assertSame([
+            ['user_id' => 1, 'amount' => -12.5],
+            ['user_id' => 2, 'amount' => 12.5],
+        ], $movement['legs']);
+
+        $this->assertTrue($db->began);
+        $this->assertTrue($db->committed);
+        $this->assertFalse($db->rolledBack);
+        $this->assertSame([[
+            'table' => 'xf_oc_charge',
+            'row' => [
+                'content_type' => 'post',
+                'content_id' => 10,
+                'user_id' => 1,
+                'author_user_id' => 2,
+                'currency_id' => 3,
+                'amount' => 12.5,
+                'charge_date' => 1700000000,
+            ],
+        ]], $db->inserts);
+        $this->assertSame([
+            [1, 3, -12.5, 'post', 10],
+            [2, 3, 12.5, 'post', 10],
+        ], $events);
+    }
+
+    public function testPurchaseStoresQuantizedLegAmounts(): void
+    {
+        $db = new PurchaseDbStub(PurchaseDbStub::validUsers());
+        $ledger = new LedgerWriteSpy($db, 'ok');
+        $ledger->decimals = 2;
+        $events = [];
+        $charge = new ContentCharge($db, $ledger, static function (...$args) use (&$events): void {
+            $events[] = $args;
+        });
+
+        $this->assertSame('ok', $charge->purchase(1, 2, 3, 12.345, 'post', 10));
+        $this->assertSame([
+            ['user_id' => 1, 'amount' => -12.345],
+            ['user_id' => 2, 'amount' => 12.345],
+        ], $ledger->movements[0]['legs']);
+        $this->assertSame(12.35, $db->inserts[0]['row']['amount']);
+        $this->assertSame([
+            [1, 3, -12.35, 'post', 10],
+            [2, 3, 12.35, 'post', 10],
+        ], $events);
+    }
+
+    public static function ledgerFailures(): array
+    {
+        return [
+            'inactive currency' => ['currency_inactive', 'invalid'],
+            'zero after rounding' => ['zero', 'invalid'],
+            'insufficient funds' => ['insufficient', 'no_funds'],
+            'missing user' => ['no_user', 'invalid_author'],
+        ];
+    }
+
+    #[DataProvider('ledgerFailures')]
+    public function testPurchaseMapsLedgerVerdictsAndWritesNothingOnFailure(string $verdict, string $expected): void
+    {
+        $db = new PurchaseDbStub(PurchaseDbStub::validUsers());
+        $ledger = new LedgerWriteSpy($db, $verdict);
+        $events = [];
+        $charge = new ContentCharge($db, $ledger, static function (...$args) use (&$events): void {
+            $events[] = $args;
+        });
+
+        $this->assertSame($expected, $charge->purchase(1, 2, 3, 5.0, 'post', 10));
+        $this->assertCount(1, $ledger->movements);
+        $this->assertTrue($db->began);
+        $this->assertFalse($db->committed);
+        $this->assertTrue($db->rolledBack);
+        $this->assertSame([], $db->inserts);
+        $this->assertSame([], $events);
+    }
+
+    public function testExistingPurchaseReturnsAlreadyPaidWithoutLedgerWrite(): void
+    {
+        $db = new PurchaseDbStub(PurchaseDbStub::validUsers(), 9);
+        $ledger = new LedgerWriteSpy($db, 'ok');
+        $events = [];
+        $charge = new ContentCharge($db, $ledger, static function (...$args) use (&$events): void {
+            $events[] = $args;
+        });
+
+        $this->assertSame('already_paid', $charge->purchase(1, 2, 3, 5.0, 'post', 10));
+        $this->assertSame([], $ledger->movements);
+        $this->assertTrue($db->committed);
+        $this->assertFalse($db->rolledBack);
+        $this->assertSame([], $db->inserts);
+        $this->assertSame([], $events);
+    }
+
+    public function testBlockedStandingReturnsInvalidAuthorWithoutLedgerWrite(): void
+    {
+        $db = new PurchaseDbStub([
+            ['user_id' => 1, 'user_state' => 'email_confirm', 'is_banned' => 0],
+            ['user_id' => 2, 'user_state' => 'valid', 'is_banned' => 0],
+        ]);
+        $ledger = new LedgerWriteSpy($db, 'ok');
+        $charge = new ContentCharge($db, $ledger, static function (): void {
+        });
+
+        $this->assertSame('invalid_author', $charge->purchase(1, 2, 3, 5.0, 'post', 10));
+        $this->assertSame([], $ledger->movements);
+        $this->assertTrue($db->rolledBack);
+        $this->assertSame([], $db->inserts);
+    }
+
+    public function testInputValidationPreservesStatuses(): void
+    {
+        $db = new PurchaseDbStub(PurchaseDbStub::validUsers());
+        $ledger = new LedgerWriteSpy($db, 'ok');
+        $charge = new ContentCharge($db, $ledger, static function (): void {
+        });
+
+        $this->assertSame('self', $charge->purchase(1, 1, 3, 5.0, 'post', 10));
+        $this->assertSame('invalid', $charge->purchase(1, 2, 3, 0.0, 'post', 10));
+        $this->assertSame('invalid', $charge->purchase(1, 2, 3, 5.0, '', 10));
+        $this->assertFalse($db->began);
+        $this->assertSame([], $ledger->movements);
+    }
+}
+
+final class PurchaseDbStub
+{
+    public bool $began = false;
+    public bool $committed = false;
+    public bool $rolledBack = false;
+    /** @var array<int, array{table: string, row: array<string, mixed>}> */
+    public array $inserts = [];
+    /** @var array<int, array<string, mixed>> */
+    public array $lockedRows;
+    /** @var mixed */
+    public $existing;
+
+    /**
+     * @param array<int, array<string, mixed>> $lockedRows
+     * @param mixed $existing
+     */
+    public function __construct(array $lockedRows, $existing = null)
+    {
+        $this->lockedRows = $lockedRows;
+        $this->existing = $existing;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public static function validUsers(): array
+    {
+        return [
+            ['user_id' => 1, 'user_state' => 'valid', 'is_banned' => 0],
+            ['user_id' => 2, 'user_state' => 'valid', 'is_banned' => 0],
+        ];
+    }
+
+    public function beginTransaction(): void
+    {
+        $this->began = true;
+    }
+
+    public function commit(): void
+    {
+        $this->committed = true;
+    }
+
+    public function rollBack(): void
+    {
+        $this->rolledBack = true;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    public function fetchAll($sql, array $params = []): array
+    {
+        return $this->lockedRows;
+    }
+
+    /** @return mixed */
+    public function fetchOne($sql, array $params = [])
+    {
+        return $this->existing;
+    }
+
+    public function fetchRow($sql, $params = []): void
+    {
+        throw new \LogicException('ContentCharge must let LedgerWrite read currency and balance rows.');
+    }
+
+    /** @param array<string, mixed> $data */
+    public function insert($table, array $data): void
+    {
+        $this->inserts[] = ['table' => $table, 'row' => $data];
+    }
+}
+
+final class LedgerWriteSpy extends LedgerWrite
+{
+    public string $verdict;
+    public ?int $decimals = null;
+    /** @var array<int, array<string, mixed>> */
+    public array $movements = [];
+
+    /** @param mixed $db */
+    public function __construct($db, string $verdict)
+    {
+        parent::__construct($db, static function (): int {
+            return 1;
+        }, RequestCache::instance());
+        $this->verdict = $verdict;
+    }
+
+    public function commit(array $movement, ?array &$applied = null): string
+    {
+        $this->movements[] = $movement;
+        $applied = null;
+        if ($this->verdict === 'ok') {
+            $applied = [];
+            foreach ($movement['legs'] ?? [] as $leg) {
+                $amount = (float)($leg['amount'] ?? 0.0);
+                if ($this->decimals !== null) {
+                    $amount = round($amount, $this->decimals);
+                }
+                $applied[] = [
+                    'user_id' => (int)$leg['user_id'],
+                    'amount' => $amount,
+                    'content_id' => $leg['content_id'] ?? null,
+                ];
+            }
+        }
+        return $this->verdict;
     }
 }
