@@ -12,7 +12,9 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `addon.json` | Add-on meta. Current: 1.0.0 / 1000070. Requires XF 2.3.0+, PHP 8.2+ |
 | `Setup.php` | Install/upgrade/uninstall steps. Owns schema + seed data |
 | `Listener.php` | All code-event listener callbacks (no business logic) |
-| `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `LedgerWrite`, `InflationMint`, `DemurrageRunner`, `BackfillRunner` and `HistoryPrune` modules and keeps the public API integrators call |
+| `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `Earning`, `LedgerWrite`, `InflationMint`, `DemurrageRunner`, `BackfillRunner` and `HistoryPrune` modules and keeps the public API integrators call |
+| `Service/Earning.php` | **The one award decision chain**: takes an `EarningContext` with raw visibility/first-post facts and owns visibility, first-post and forum/group scope, daily caps, dedupe keys, inflation/faucet clamp requests and award alert dispatch. Account standing is enforced by the shared award write on the same locked user row as the ledger movement. `Transact::awardByTrigger()` and `Transact::award()` delegate here |
+| `Service/EarningContext.php` | Immutable award context: trigger, member, content, node, group ids, dedupe key, and raw `isVisible`/`isFirstPost` facts defaulting to visible and not a first post |
 | `Service/LedgerWrite.php` | **The one runtime author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; `rebuildBalances()` recomputes cached balances and the mirror for rebuilds, and `purgeBalance()` drops a deleted member's row. Callers own the transaction and the post-commit event, and every write drops the request cache. Only one-time `Setup` migrations write balances outside it |
 | `Service/InflationMint.php` | **The shared member-mint seam in front of `LedgerWrite`**: owns inflation settings and applicability, the locked balance and daily-faucet allowance reads, the clamp verdict, the `LedgerWrite::commit()` call, and the faucet row recorded inside the caller's transaction only after a successful commit. Redeem uses its all-or-nothing mode; member-facing adjustments use its partial-credit mode and track the faucet ledger whenever inflation is enabled (trusted adjustments bypass inflation). Callers own the transaction, user/code locks and post-commit event |
 | `Service/RequestCache.php` | **The one request-scoped memo**: balance rows, active event rows, the primary currency id, the charge price/unlock-count state and the per-request `ContentCharge` instance. Writes call `invalidate()`; tests call `reset()` |
@@ -100,8 +102,15 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `entity_post_delete` (`XF\Entity\Post`) | `postEntityPostDelete` | removes unlock rows for the deleted post |
 | `user_delete_clean_init` (no hint) | `userDeleteCleanInit` | removes unlock rows where the member was payer/author |
 
-All earning paths funnel into `Transact::awardByTrigger()` (awards EVERY active
-event for the trigger, so overlapping per-currency events stack) → `adjust()`.
+All earning paths funnel into `Service/Earning` through
+`Transact::award(EarningContext $context)`; `Transact::awardByTrigger()` keeps
+its documented signature as a thin delegate that builds a context with the
+default raw facts (visible, not a first post). `Earning` awards EVERY active
+event for the trigger (so overlapping per-currency events stack), owning
+visibility/first-post and forum/group scope, daily caps, dedupe keys, the
+inflation/faucet clamp request and award alert dispatch, then writes through
+the shared award transaction. Account standing is checked on the same locked
+`xf_user` row as that movement; privileged `adjust()` remains ungated.
 Amounts are quantized to each currency's decimals before any check; dust that
 rounds to zero is refused. Reaction awards carry a per-reactor dedupe key, so
 un-react/re-react cycles pay once per reactor per content. Threads/replies
@@ -125,10 +134,11 @@ change fires the `oc_credits_adjust` code event with
   banned, rejected and disabled accounts earn nothing; unconfirmed and
   awaiting-approval accounts earn and receive but cannot send or unlock;
   `email_bounce` counts as an active account, so it may do all four. The
-  services (`Transact::transfer()`, `Transact::redeem()`,
-  `ContentCharge::purchase()`) enforce the verdict on the row they lock, and
-  the controllers refuse early for the message. The top-holders widget keeps
-  its strict `valid` filter as a display choice, not standing.
+  services (`Service/Earning`'s award write, `Transact::transfer()`,
+  `Transact::redeem()`, `ContentCharge::purchase()`) enforce the verdict on the
+  row they lock, and the controllers refuse early for the message. The public
+  privileged `Transact::adjust()` remains ungated by standing. The top-holders
+  widget keeps its strict `valid` filter as a display choice, not standing.
 * Transfers always floor at zero; `adjust()` enforces each currency's
   `allow_negative` and refuses unknown users/currencies and inactive
   currencies. Positive deltas are always allowed so a legacy negative balance
@@ -160,7 +170,8 @@ change fires the `oc_credits_adjust` code event with
   headroom is floored to the currency's smallest unit so legacy sub-unit
   balances cannot round their way over the cap. The faucet is tracked in
   `xf_oc_faucet`, never derived from event rows. Member mints go through the
-  shared `InflationMint` module and `LedgerWrite`. Redeems are all-or-nothing:
+  shared `InflationMint` module (requested by `Service/Earning` for awards) and
+  `LedgerWrite`. Redeems are all-or-nothing:
   a capped code stays unused and returns `capped`; their faucet row commits
   only with a successful mint and only when the faucet is on. Member-facing
   `adjust()` callers pass `$respectInflation = true` and take partial credit
@@ -226,8 +237,8 @@ change fires the `oc_credits_adjust` code event with
   counts every member mint in `xf_oc_faucet` (all sources share the one
   allowance); stale faucet/claim rows are pruned on every inflation tick.
 * Earnings require a participable account: banned, rejected, and disabled
-  members earn nothing from any trigger (checked once in
-  `awardByTrigger()`, mirroring the register path).
+  members earn nothing from any trigger (checked on the locked member row in
+  the shared award write, mirroring the register path).
 * Tools (`oc-tools` admin route): rebuild (sync service call + result view),
   one-shot/resumable historical backfill (lump sums per member per post/thread
   event, scoped by the event's forum/group restrictions, completion keyed on
@@ -289,10 +300,15 @@ change fires the `oc_credits_adjust` code event with
   subclass may call the protected `result()`), never hand-copy the keys, so a
   new result field flows through one definition.
 * Domain logic that is not an XF service is a plain class under `Service/`
-  (`AwardScope`, `AccountStanding`, `InflationClamp`, `InflationMint`, `LedgerWrite`,
-  `DemurrageRunner`, `BackfillRunner`, `HistoryPrune`, `ContentCharge`, `ChargeAccess`,
-  `WalletView`), constructed
+  (`Earning`, `EarningContext`, `AwardScope`, `AccountStanding`, `InflationClamp`,
+  `InflationMint`, `LedgerWrite`, `DemurrageRunner`, `BackfillRunner`, `HistoryPrune`,
+  `ContentCharge`, `ChargeAccess`, `WalletView`), constructed
   directly or through a `Transact` factory. You do not need `\XF::app()->service()` for it.
+* Award decisions go through `Service/Earning` via `EarningContext` with raw
+  visibility/first-post facts; no caller passes hardcoded scope booleans.
+  `AwardScope` and `InflationClamp` stay internal seams shared with backfill
+  and redemption. Award standing is enforced on the locked user row by the
+  shared award write; privileged `Transact::adjust()` keeps its ungated default.
 * Presentation decisions for the wallet live in `Service/WalletView`, not in
   the controller, entity getters, widget or templates. Add a view rule there so
   the wallet, profile pane and leaderboard cannot drift.
