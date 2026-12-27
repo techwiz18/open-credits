@@ -12,8 +12,9 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `addon.json` | Add-on meta. Current: 1.0.0 / 1000070. Requires XF 2.3.0+, PHP 8.2+ |
 | `Setup.php` | Install/upgrade/uninstall steps. Owns schema + seed data |
 | `Listener.php` | All code-event listener callbacks (no business logic) |
-| `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `LedgerWrite` and `HistoryPrune` modules and keeps the public API integrators call |
+| `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `LedgerWrite`, `InflationMint`, `DemurrageRunner`, `BackfillRunner` and `HistoryPrune` modules and keeps the public API integrators call |
 | `Service/LedgerWrite.php` | **The one author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; callers own the transaction and the post-commit event, and every commit drops the request cache |
+| `Service/InflationMint.php` | **The shared member-mint module**: owns inflation settings and applicability, the locked balance and daily-faucet allowance reads, the clamp verdict, the `LedgerWrite` commit, and the faucet row recorded inside the caller's transaction only after a successful commit. Redeem uses its all-or-nothing mode; callers own the transaction, code/user locks and post-commit event |
 | `Service/RequestCache.php` | **The one request-scoped memo**: balance rows, active event rows, the primary currency id, the charge price/unlock-count state and the per-request `ContentCharge` instance. Writes call `invalidate()`; tests call `reset()` |
 | `Service/Ledger.php` | Ledger vocabulary: the one trigger-label map (`label()`, award-only `eventTriggers()`), trigger constants, and stored markers (`NOTE_BACKFILL`, `NOTE_REACTION_PREFIX`) shared by history, alerts, and the prune guard |
 | `Service/AccountStanding.php` | **The one account-standing rule**: four verdicts (earn, receive, send, unlock) over one state table, pure so every money path reads the same decision |
@@ -157,8 +158,10 @@ change fires the `oc_credits_adjust` code event with
   `awardByTrigger`, redemptions) to the headroom / remaining allowance; the
   headroom is floored to the currency's smallest unit so legacy sub-unit
   balances cannot round their way over the cap. The faucet is tracked in
-  `xf_oc_faucet`, never derived from event rows. Redeems reject with `capped`
-  (code left unused) when they would breach the cap or exhaust the faucet.
+  `xf_oc_faucet`, never derived from event rows. Redeems go through the shared
+  `InflationMint` module and reject with `capped` (code left unused) when they
+  would breach the cap or exhaust the faucet; its faucet row commits only with
+  a successful mint and only when the faucet is on.
   Transfers and charges are supply-neutral and never clamped. The public
   `adjust()` is privileged and bypasses both; member-facing callers pass
   `$respectInflation = true`. A daily award clamped to zero by an exhausted faucet writes a marker
@@ -276,8 +279,9 @@ change fires the `oc_credits_adjust` code event with
   subclass may call the protected `result()`), never hand-copy the keys, so a
   new result field flows through one definition.
 * Domain logic that is not an XF service is a plain class under `Service/`
-  (`AwardScope`, `AccountStanding`, `InflationClamp`, `LedgerWrite`, `DemurrageRunner`,
-  `BackfillRunner`, `HistoryPrune`, `ContentCharge`, `ChargeAccess`, `WalletView`), constructed
+  (`AwardScope`, `AccountStanding`, `InflationClamp`, `InflationMint`, `LedgerWrite`,
+  `DemurrageRunner`, `BackfillRunner`, `HistoryPrune`, `ContentCharge`, `ChargeAccess`,
+  `WalletView`), constructed
   directly or through a `Transact` factory. You do not need `\XF::app()->service()` for it.
 * Presentation decisions for the wallet live in `Service/WalletView`, not in
   the controller, entity getters, widget or templates. Add a view rule there so

@@ -362,8 +362,8 @@ class Transact extends AbstractService
                 return false;
             }
             $faucetDayStart = 0;
-            if ($respectInflation && $amount > 0 && $this->inflationApplies($currencyId)) {
-                $settings = $this->inflationSettings();
+            if ($respectInflation && $amount > 0 && $this->inflationMint()->applies($currencyId)) {
+                $settings = $this->inflationMint()->settings();
                 if ($settings['enabled']) {
                     $balance = (float)$db->fetchOne(
                         'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
@@ -482,8 +482,9 @@ class Transact extends AbstractService
 
     /**
      * Records a member mint in the daily faucet ledger. Must run inside the
-     * caller's transaction so the row commits with the award. Shared by
-     * adjust() and redeem() so every mint counts toward the one allowance.
+     * caller's transaction so the row commits with the award. Redeem tracks
+     * through InflationMint; adjust() still writes its row here until it
+     * moves onto the shared module.
      */
     protected function trackFaucetMint(int $userId, int $currencyId, int $dayStart, float $amount): void
     {
@@ -752,60 +753,31 @@ class Transact extends AbstractService
                 $db->rollBack();
                 return 'invalid_amount';
             }
-            $faucetDayStart = 0;
-            if ($this->inflationApplies($currencyId)) {
-                $settings = $this->inflationSettings();
-                if ($settings['enabled']) {
-                    $balance = (float)$db->fetchOne(
-                        'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
-                        [$userId, $currencyId]
-                    );
-                    // Redeem is all-or-nothing — a capped code stays
-                    // unused instead of half-consumed — while adjust() takes
-                    // partial credit; both verdicts come out of credited().
-                    // Faucet rows only when the faucet is on (historic redeem
-                    // behavior); adjust() alone keeps the always-track ledger
-                    // for a mid-day faucet switch-on.
-                    $earnedToday = 0.0;
-                    if ($settings['faucet'] > 0) {
-                        $faucetDayStart = self::dayStart();
-                        $earnedToday = (float)$db->fetchOne(
-                            'SELECT COALESCE(amount, 0) FROM xf_oc_faucet'
-                            . ' WHERE user_id = ? AND currency_id = ? AND day_start = ? FOR UPDATE',
-                            [$userId, $currencyId, $faucetDayStart]
-                        );
-                    }
-                    if (!InflationClamp::fitsFull(
-                        $amount,
-                        $balance,
-                        $earnedToday,
-                        $settings['cap'],
-                        $settings['faucet'],
-                        (int)$currency['decimals']
-                    )) {
-                        $db->rollBack();
-                        return 'capped';
-                    }
-                }
+            // Redeem is all-or-nothing — a capped code stays unused instead
+            // of half-consumed — while adjust() takes partial credit; the
+            // shared mint module owns the clamp, ledger commit and faucet row.
+            // Faucet rows only when the faucet is on (historic redeem
+            // behavior); adjust() alone keeps the always-track ledger for a
+            // mid-day faucet switch-on.
+            $verdict = $this->inflationMint()->commitAllOrNothing(
+                $userId,
+                $currencyId,
+                $amount,
+                (int)$currency['decimals'],
+                [
+                    'trigger' => Ledger::TRIGGER_REDEEM,
+                    'content_type' => 'code',
+                    'content_id' => (int)$row['code_id'],
+                    'note' => 'code #' . (int)$row['code_id'],
+                ]
+            );
+            if ($verdict === 'capped') {
+                $db->rollBack();
+                return 'capped';
             }
-            if (!$this->allowsResultingBalance($userId, $currencyId, $amount, (int)$currency['allow_negative'])) {
+            if ($verdict !== 'ok') {
                 $db->rollBack();
                 return 'invalid_amount';
-            }
-
-            $this->applyBalanceDelta($userId, $currencyId, $amount);
-            $db->insert('xf_oc_transaction', [
-                'user_id' => $userId,
-                'currency_id' => $currencyId,
-                'amount' => $amount,
-                'trigger' => Ledger::TRIGGER_REDEEM,
-                'content_type' => 'code',
-                'content_id' => (int)$row['code_id'],
-                'note' => 'code #' . (int)$row['code_id'],
-                'log_date' => \XF::$time,
-            ]);
-            if ($faucetDayStart > 0) {
-                $this->trackFaucetMint($userId, $currencyId, $faucetDayStart, $amount);
             }
             $db->query(
                 'UPDATE xf_oc_code SET uses = uses + 1 WHERE code_id = ?',
@@ -831,6 +803,25 @@ class Transact extends AbstractService
         return new LedgerWrite($this->db(), function (): int {
             return $this->primaryCurrencyId();
         }, $this->requestCache());
+    }
+
+    /**
+     * Shared member-mint module: inflation settings/applicability, the
+     * clamp verdict, the LedgerWrite commit and faucet tracking.
+     */
+    public function inflationMint(): InflationMint
+    {
+        return new InflationMint(
+            $this->db(),
+            $this->app->options(),
+            function (): int {
+                return $this->primaryCurrencyId();
+            },
+            $this->ledgerWrite(),
+            function (): int {
+                return self::dayStart();
+            }
+        );
     }
 
     /**
@@ -862,7 +853,7 @@ class Transact extends AbstractService
         return new DemurrageRunner(
             $db,
             function (): array {
-                return $this->inflationSettings();
+                return $this->inflationMint()->settings();
             },
             $currencyId,
             $this->ledgerWrite(),
@@ -946,28 +937,6 @@ class Transact extends AbstractService
             return $shifted - ($shifted % 86400) - $offsetHours * 3600;
         }
         return $now - ($now % 86400);
-    }
-
-    /**
-     * Inflation settings, primary currency only. Amounts are in currency
-     * units; 0 disables the individual lever.
-     */
-    protected function inflationSettings(): array
-    {
-        $options = $this->app->options();
-        $rate = (float)($options->ocInflationDemurrageRate ?? 0);
-        return [
-            'enabled' => (bool)($options->ocInflationEnabled ?? false),
-            'cap' => max(0.0, (float)($options->ocInflationBalanceCap ?? 0)),
-            'faucet' => max(0.0, (float)($options->ocInflationFaucetDaily ?? 0)),
-            'rate' => max(0.0, min(100.0, $rate)),
-            'days' => max(1, (int)($options->ocInflationDemurrageDays ?? 7)),
-        ];
-    }
-
-    protected function inflationApplies(int $currencyId): bool
-    {
-        return $currencyId > 0 && $currencyId === $this->primaryCurrencyId();
     }
 
     /**
@@ -1129,7 +1098,7 @@ class Transact extends AbstractService
         if ($amounts === []) {
             return true;
         }
-        $settings = $this->inflationSettings();
+        $settings = $this->inflationMint()->settings();
         $db = $this->db();
         $balance = (float)$db->fetchOne(
             'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
