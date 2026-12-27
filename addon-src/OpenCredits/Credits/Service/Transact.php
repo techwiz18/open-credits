@@ -580,11 +580,8 @@ class Transact extends AbstractService
         return $this->requestCache()->contentCharge(function (): ContentCharge {
             return new ContentCharge(
                 $this->db(),
-                function (int $userId, int $currencyId, float $amount): void {
-                    $this->applyBalanceDelta($userId, $currencyId, $amount);
-                },
+                $this->ledgerWrite(),
                 function (int $userId, int $currencyId, float $amount, string $contentType, int $contentId): void {
-                    $this->requestCache()->invalidate();
                     $this->fireAdjustEvent([$userId, $currencyId, $amount, Ledger::TRIGGER_CHARGE, $contentId]);
                 }
             );

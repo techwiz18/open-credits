@@ -22,7 +22,7 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Service/DemurrageRunner.php` | Demurrage pass lifecycle behind `run(batchSize, force, budget) → busy / done / resume`; owns the burn math (`burn()`) and the "pass can run" verdict, so preview and the pass share one formula; burns and orphan purges go through the `LedgerWrite` module supplied by `Transact` |
 | `Service/BackfillRunner.php` | Historical-backfill lifecycle behind `preview()` and `run(eventIds, scope, force, batchSize) → done / incomplete / rebuild_failed / no_events / no_eligible_events / inactive_currencies`; owns the candidate query, the `AwardScope` tally, the batch loop, the resume/completion marker, and the post-run rebuild, so preview and the run share one query; ledger rows go through the `LedgerWrite` module supplied by `Transact` |
 | `Service/HistoryPrune.php` | **The one history-prune module**: `preview()` and `run()` over one `deletable()` predicate and one current-day cutoff; batches per-member snapshots; `Transact::pruneHistory()` and the admin Tools preview/save both go through it |
-| `Service/ContentCharge.php` | `[charge]` premium-content module: the one access verdict (built on `ChargeAccess`), parser-based post price (highest valid block), idempotent per-(content, member, currency) purchase, paid/unlock-count reads, orphan unlock-row purge, and the per-request prior-purchase memo |
+| `Service/ContentCharge.php` | `[charge]` premium-content module: the one access verdict (built on `ChargeAccess`), parser-based post price (highest valid block), idempotent per-(content, member, currency) purchase (charge row plus one two-leg `LedgerWrite` movement), paid/unlock-count reads, orphan unlock-row purge, and the per-request prior-purchase memo |
 | `Service/ChargeAccess.php` | **The one charge-access verdict table**: `denied` → `author` → `staff` → `bypass` → `paid` → `locked`, pure so render and unlock share one answer |
 | `Entity/Currency.php`, `Entity/CreditEvent.php`, `Entity/Transaction.php` | Entity structures for the 3 tables |
 | `BbCode/Charge.php` | `[charge=X]` renderer: view gates, locked box, author stats |
@@ -273,8 +273,8 @@ change fires the `oc_credits_adjust` code event with
 
 * Never write balances or insert ledger rows outside `Service/LedgerWrite.php`
   (callers reach it through `Transact::ledgerWrite()`; `Transact` still holds
-  its legacy `applyBalanceDelta` until the last caller moves). `DemurrageRunner`
-  and `BackfillRunner` mutate balances only through the module.
+  its legacy `applyBalanceDelta` until the last caller moves). `DemurrageRunner`,
+  `BackfillRunner` and `ContentCharge` mutate balances only through the module.
 * Test stubs derive canned service results from the owner's factory (a stub
   subclass may call the protected `result()`), never hand-copy the keys, so a
   new result field flows through one definition.
@@ -293,12 +293,13 @@ change fires the `oc_credits_adjust` code event with
   price/unlock-count state and the one `ContentCharge` instance. Production
   writes call `invalidate()` from `LedgerWrite::commit()`/`purgeBalance()`, the
   legacy adjust/transfer/redeem post-commit paths, the balance rebuild,
-  `HistoryPrune::run()`, the admin currency switch, and the charge purchase
-  post-commit, so a new write path cannot serve a stale read. `Listener::visitorSetup()`
+  `HistoryPrune::run()`, and the admin currency switch, so a new write path
+  cannot serve a stale read. `Listener::visitorSetup()`
   calls `RequestCache::reset()` at the request boundary; tests call it between
   cases. There is no per-section clear method left to call. `ContentCharge` keeps
   its prior-purchase memo as an instance property inside the cache, and a
-  purchase invalidates the cache so the next access check is DB-fresh.
+  purchase writes through `LedgerWrite::commit()`, which invalidates the cache
+  so the next access check is DB-fresh.
   `BbCode\Charge` reads its post price and unlock count through the same cache
   instead of keeping statics of its own.
 * Id-list parsing (JSON columns, comma-separated form input) lives in exactly
