@@ -193,6 +193,28 @@ class ContentChargeTest extends TestCase
         ], $events);
     }
 
+    public function testPurchaseStoresQuantizedLegAmounts(): void
+    {
+        $db = new PurchaseDbStub(PurchaseDbStub::validUsers());
+        $ledger = new LedgerWriteSpy($db, 'ok');
+        $ledger->decimals = 2;
+        $events = [];
+        $charge = new ContentCharge($db, $ledger, static function (...$args) use (&$events): void {
+            $events[] = $args;
+        });
+
+        $this->assertSame('ok', $charge->purchase(1, 2, 3, 12.345, 'post', 10));
+        $this->assertSame([
+            ['user_id' => 1, 'amount' => -12.345],
+            ['user_id' => 2, 'amount' => 12.345],
+        ], $ledger->movements[0]['legs']);
+        $this->assertSame(12.35, $db->inserts[0]['row']['amount']);
+        $this->assertSame([
+            [1, 3, -12.35, 'post', 10],
+            [2, 3, 12.35, 'post', 10],
+        ], $events);
+    }
+
     public static function ledgerFailures(): array
     {
         return [
@@ -343,6 +365,7 @@ final class PurchaseDbStub
 final class LedgerWriteSpy extends LedgerWrite
 {
     public string $verdict;
+    public ?int $decimals = null;
     /** @var array<int, array<string, mixed>> */
     public array $movements = [];
 
@@ -355,9 +378,24 @@ final class LedgerWriteSpy extends LedgerWrite
         $this->verdict = $verdict;
     }
 
-    public function commit(array $movement): string
+    public function commit(array $movement, ?array &$applied = null): string
     {
         $this->movements[] = $movement;
+        $applied = null;
+        if ($this->verdict === 'ok') {
+            $applied = [];
+            foreach ($movement['legs'] ?? [] as $leg) {
+                $amount = (float)($leg['amount'] ?? 0.0);
+                if ($this->decimals !== null) {
+                    $amount = round($amount, $this->decimals);
+                }
+                $applied[] = [
+                    'user_id' => (int)$leg['user_id'],
+                    'amount' => $amount,
+                    'content_id' => $leg['content_id'] ?? null,
+                ];
+            }
+        }
         return $this->verdict;
     }
 }

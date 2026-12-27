@@ -173,6 +173,7 @@ class ContentCharge
                 return 'already_paid';
             }
             $now = \XF::$time;
+            $applied = null;
             $verdict = $this->ledgerWrite->commit([
                 'currency_id' => $currencyId,
                 'trigger' => Ledger::TRIGGER_CHARGE,
@@ -185,7 +186,7 @@ class ContentCharge
                     ['user_id' => $fromUserId, 'amount' => -$amount],
                     ['user_id' => $toUserId, 'amount' => $amount],
                 ],
-            ]);
+            ], $applied);
             if ($verdict !== 'ok') {
                 $db->rollBack();
                 if ($verdict === 'insufficient') {
@@ -197,6 +198,9 @@ class ContentCharge
                 // currency_inactive and zero both mean the price cannot be paid.
                 return 'invalid';
             }
+            // LedgerWrite quantized the legs; the charge row and events
+            // report what actually moved.
+            $amount = (float)$applied[1]['amount'];
             $db->insert('xf_oc_charge', [
                 'content_type' => $type,
                 'content_id' => $contentId,
