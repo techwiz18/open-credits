@@ -6,9 +6,9 @@ use OpenCredits\Credits\Entity\CreditEvent;
 
 /**
  * Single award-eligibility verdict shared by the live award path
- * (Transact::awardByTrigger) and the historical backfill
- * (BackfillRunner). Pure: facts in, bool out — no entities, no DB.
- * Award limits (daily caps, dedupe keys, faucet) live elsewhere.
+ * (Service/Earning) and the historical backfill (BackfillRunner). Pure:
+ * facts in, bool out — no entities, no DB. Award limits (daily caps,
+ * dedupe keys, faucet) live elsewhere.
  */
 class AwardScope
 {

@@ -171,6 +171,14 @@ Covered today:
 - `AwardEligibilityTest` — banned, rejected, and disabled members earn nothing
   from any trigger, while valid and awaiting-approval members earn normally;
   ineligible members also leave no daily-claim marker behind.
+- `EarningTest` — the earning module's award entry points: locked-row standing
+  over a stale cached entity, context visibility/first-post defaults, forum and
+  group scope, shared daily caps and dedupe, cap/faucet clamping, award alert
+  payload and gates, and the untouched privileged `adjust()` standing bypass.
+- `EarningModuleTest` (unit) — the earning decision chain with stubs: context
+  defaults, hidden/first-post skips, scope and group loading, daily cap and
+  dedupe short-circuits, inflation request and alert dispatch, and refused-award
+  silence.
 - `CreditEventTest` (unit) — the shared id-list decoder: comma-separated,
   JSON, and array inputs dedupe to the same list, so repeated ids cannot slip
   past the exact-duplicate guard.

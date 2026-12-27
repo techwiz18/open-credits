@@ -5,9 +5,10 @@ namespace OpenCredits\Credits\Service;
 use XF\Service\AbstractService;
 
 /**
- * Façade for every money path. Balance changes, the xf_user.oc_credits mirror
- * and xf_oc_transaction rows are authored only by Service/LedgerWrite.php;
- * member mints also pass through Service/InflationMint.php.
+ * Façade for every money path. Award decisions live in Service/Earning;
+ * balance changes, the xf_user.oc_credits mirror and xf_oc_transaction rows
+ * are authored only by Service/LedgerWrite.php; member mints also pass
+ * through Service/InflationMint.php.
  */
 class Transact extends AbstractService
 {
@@ -111,7 +112,7 @@ class Transact extends AbstractService
 
     /**
      * Active event rows for a trigger, with their currency, from the
-     * request cache. The award loop and AwardScope's node-context
+     * request cache. Earning's award loop and AwardScope's node-context
      * question read the same rows, so a content save pays for one query.
      *
      * @return array<int,array<string,mixed>>
@@ -137,12 +138,11 @@ class Transact extends AbstractService
      * Awards EVERY active event registered for the trigger (e.g. a thread
      * event in each currency). Returns true if at least one applied.
      *
-     * $nodeId/$userGroupIds scope events carrying forum_ids/usergroup_ids
-     * restrictions; unrestricted events always apply. Forum scoping only
-     * constrains content triggers — triggers without a forum context
-     * (register, daily_login) pass the forum check. $dedupeKey (e.g. a
-     * per-reactor marker) is stored in the ledger note and skips the award
-     * when an identical row already exists.
+     * Thin delegate for direct integrators: builds the context with the
+     * default raw content facts (visible, not a first post). $nodeId and
+     * $userGroupIds scope events carrying forum/group restrictions; $dedupeKey
+     * (e.g. a per-reactor marker) is stored in the ledger note and skips the
+     * award when an identical row already exists.
      */
     public function awardByTrigger(
         string $trigger,
@@ -153,108 +153,74 @@ class Transact extends AbstractService
         array $userGroupIds = [],
         ?string $dedupeKey = null
     ): bool {
-        // No earnings for accounts that cannot participate, mirroring the
-        // register path (banned/rejected/disabled never earn). Unapproved
-        // states (moderated, email_confirm) still earn so the register bonus
-        // is waiting when the account activates. Checked once here so every
-        // entry point (listeners, daily login, integrators) is covered.
-        if ($userId > 0 && !$this->isAwardEligible($userId)) {
-            return false;
-        }
-        $rows = $this->eventRowsForTrigger($trigger);
-        if (!$rows) {
-            return false;
-        }
+        return $this->award(new EarningContext(
+            $trigger,
+            $userId,
+            $contentId,
+            $contentType,
+            $nodeId,
+            $userGroupIds,
+            $dedupeKey
+        ));
+    }
 
-        $applied = false;
-        $needsGroups = false;
-        foreach ($rows as $row) {
-            $rawGroups = $row['usergroup_ids'] ?? null;
-            if (is_string($rawGroups)
-                ? ($rawGroups !== '' && $rawGroups !== '[]' && $rawGroups !== 'null')
-                : !empty($rawGroups)
-            ) {
-                $needsGroups = true;
-                break;
-            }
-        }
-        $groupIds = $userGroupIds !== []
-            ? $userGroupIds
-            : ($needsGroups ? $this->loadEarnerGroupIds($userId) : []);
-        foreach ($rows as $row) {
-            // Eligibility lives in AwardScope. Participation was enforced
-            // above (isAwardEligible); visibility and first-post are vetted
-            // by callers (Listener) before this point, so they arrive true —
-            // no new refusals for direct awardByTrigger callers.
-            if (!AwardScope::eligible($row, $nodeId, $groupIds, true, false, true)) {
-                continue;
-            }
-            if (!$this->passesDailyLimit($userId, $trigger, (int)$row['max_per_day'], (int)$row['currency_id'])) {
-                continue;
-            }
-            if ($dedupeKey !== null && $dedupeKey !== '' && $this->dedupeKeyUsed($userId, $trigger, $contentType, $contentId, $dedupeKey)) {
-                continue;
-            }
-            $credited = null;
-            if ($this->adjust($userId, (int)$row['currency_id'], (float)$row['amount'], $trigger, $contentId, (string)$dedupeKey, $contentType, true, $credited)) {
-                $applied = true;
-                if (!empty($row['send_alert'])) {
-                    $this->sendEarnAlert($userId, $row, $trigger, null, null, $credited);
+    /**
+     * Context-based award entry: the Earning module owns the full decision
+     * chain, with raw visibility/first-post facts defaulting to visible and
+     * not a first post on EarningContext.
+     */
+    public function award(EarningContext $context): bool
+    {
+        return $this->earning()->award($context);
+    }
+
+    /**
+     * The earning module. Owns award eligibility (scope, visibility,
+     * first-post), daily limits, dedupe, locked-row standing, clamp and alert
+     * dispatch; the award write shares the privileged adjust transaction.
+     */
+    public function earning(): Earning
+    {
+        return new Earning(
+            $this->db(),
+            $this->app,
+            function (string $trigger): array {
+                return $this->eventRowsForTrigger($trigger);
+            },
+            function (
+                int $userId,
+                int $currencyId,
+                float $amount,
+                string $trigger,
+                int $contentId,
+                string $note,
+                string $contentType,
+                bool $respectInflation
+            ): ?float {
+                $credited = null;
+                if (!$this->writeAdjustment(
+                    $userId,
+                    $currencyId,
+                    $amount,
+                    $trigger,
+                    $contentId,
+                    $note,
+                    $contentType,
+                    $respectInflation,
+                    $credited,
+                    true
+                )) {
+                    return null;
                 }
+                return (float)$credited;
+            },
+            function (int $userId, array $row, string $trigger, float $credited): void {
+                $this->sendEarnAlert($userId, $row, $trigger, null, null, $credited);
+            },
+            function (): int {
+                return self::dayStart();
             }
-        }
-        return $applied;
-    }
-
-    /**
-     * Whether the member may earn at all. Unknown users fail here too, but
-     * that changes nothing: adjust() already refuses them.
-     */
-    protected function isAwardEligible(int $userId): bool
-    {
-        try {
-            $user = $this->app->em()->find('XF:User', $userId);
-            if (!$user) {
-                return false;
-            }
-            return AccountStanding::canEarn(
-                (string)$user->get('user_state'),
-                !empty($user->is_banned)
-            );
-        } catch (\Throwable $e) {
-            \XF::logException($e, false, 'OpenCredits eligibility check failed: ');
-            return false;
-        }
-    }
-
-    protected function dedupeKeyUsed(int $userId, string $trigger, string $contentType, int $contentId, string $dedupeKey): bool
-    {
-        return (bool)$this->db()->fetchOne(
-            'SELECT transaction_id FROM xf_oc_transaction'
-            . ' WHERE user_id = ? AND `trigger` = ? AND content_type = ? AND content_id = ? AND note = ? LIMIT 1',
-            [$userId, $trigger, substr($contentType, 0, 25), $contentId, substr($dedupeKey, 0, 255)]
         );
-    }
-
-    /**
-     * Primary + secondary group ids of the earner, for usergroup-scoped
-     * events. Only called when at least one event carries a restriction.
-     */
-    protected function loadEarnerGroupIds(int $userId): array
-    {
-        try {
-            $user = $this->app->em()->find('XF:User', $userId);
-            if (!$user) {
-                return [];
-            }
-            return array_values(array_unique(array_merge(
-                [(int)$user->user_group_id],
-                array_map('intval', (array)$user->secondary_group_ids)
-            )));
-        } catch (\Throwable $e) {
-            \XF::logException($e, false, 'OpenCredits earner groups lookup failed: ');
-            return [];
-        }
     }
 
     /**
@@ -326,13 +292,45 @@ class Transact extends AbstractService
     /**
      * Apply a balance change. $respectInflation is used by member-facing
      * earning paths: it clamps the credit to the primary currency's balance
-     * cap and daily faucet. Admin/integrator calls leave it false (trusted).
-     * $credited receives the amount actually credited (after clamping).
-     * Both the mint clamp/faucet row and the ledger write go through
-     * InflationMint and LedgerWrite under the currency's overdraft policy.
+     * cap and daily faucet. Admin/integrator calls leave it false (trusted)
+     * and are never gated by account standing. $credited receives the amount
+     * actually credited (after clamping). Both the mint clamp/faucet row and
+     * the ledger write go through InflationMint and LedgerWrite under the
+     * currency's overdraft policy.
      */
     public function adjust(int $userId, int $currencyId, float $amount, string $trigger, int $contentId = 0, string $note = '', string $contentType = '', bool $respectInflation = false, &$credited = null): bool
     {
+        return $this->writeAdjustment(
+            $userId,
+            $currencyId,
+            $amount,
+            $trigger,
+            $contentId,
+            $note,
+            $contentType,
+            $respectInflation,
+            $credited,
+            false
+        );
+    }
+
+    /**
+     * Shared award/adjust writer. $requireStanding enforces AccountStanding
+     * on the same locked xf_user row as the movement, which the Earning module
+     * opts into; the public privileged adjust() keeps it off.
+     */
+    protected function writeAdjustment(
+        int $userId,
+        int $currencyId,
+        float $amount,
+        string $trigger,
+        int $contentId,
+        string $note,
+        string $contentType,
+        bool $respectInflation,
+        &$credited,
+        bool $requireStanding
+    ): bool {
         if ($userId <= 0 || $amount == 0.0) {
             return false;
         }
@@ -340,8 +338,18 @@ class Transact extends AbstractService
         $db = $this->db();
         $db->beginTransaction();
         try {
-            $userExists = $db->fetchOne('SELECT user_id FROM xf_user WHERE user_id = ? FOR UPDATE', $userId);
-            if (!$userExists) {
+            $user = $db->fetchRow(
+                'SELECT user_id, user_state, is_banned FROM xf_user WHERE user_id = ? FOR UPDATE',
+                $userId
+            );
+            if (!$user) {
+                $db->rollBack();
+                return false;
+            }
+            if ($requireStanding && !AccountStanding::canEarn(
+                (string)$user['user_state'],
+                !empty($user['is_banned'])
+            )) {
                 $db->rollBack();
                 return false;
             }
@@ -857,19 +865,6 @@ class Transact extends AbstractService
         return DemurrageRunner::burn($balance, $rate, $decimals);
     }
 
-    protected function passesDailyLimit(int $userId, string $trigger, int $maxPerDay, int $currencyId): bool
-    {
-        if ($maxPerDay <= 0) {
-            return true;
-        }
-        $count = (int)$this->db()->fetchOne(
-            'SELECT COUNT(*) FROM xf_oc_transaction WHERE user_id = ? AND currency_id = ? AND log_date >= ?'
-            . ' AND note != ? AND `trigger` = ?',
-            [$userId, $currencyId, self::dayStart(), Ledger::NOTE_BACKFILL, $trigger]
-        );
-        return $count < $maxPerDay;
-    }
-
     /**
      * Daily login: exactly once per calendar day, regardless of event config.
      * Called from the visitor_setup listener (every request for logged-in users).
@@ -904,7 +899,10 @@ class Transact extends AbstractService
         }
         $db->beginTransaction();
         try {
-            $db->query('SELECT user_id FROM xf_user WHERE user_id = ? FOR UPDATE', $userId);
+            $lockedUser = $db->fetchRow(
+                'SELECT user_id, user_state, is_banned FROM xf_user WHERE user_id = ? FOR UPDATE',
+                $userId
+            );
             $recheck = (int)$db->fetchOne(
                 'SELECT COUNT(*) FROM xf_oc_transaction WHERE user_id = ? AND `trigger` = ? AND log_date >= ?',
                 [$userId, Ledger::TRIGGER_DAILY_LOGIN, $start]
@@ -922,10 +920,14 @@ class Transact extends AbstractService
                 return false;
             }
             $awarded = $this->awardByTrigger(Ledger::TRIGGER_DAILY_LOGIN, $userId, $userId);
+            $eligible = $lockedUser && AccountStanding::canEarn(
+                (string)$lockedUser['user_state'],
+                !empty($lockedUser['is_banned'])
+            );
             $mark = InflationClamp::shouldMarkClaimed(
                 $awarded,
                 $this->hasActiveEvents(Ledger::TRIGGER_DAILY_LOGIN),
-                $this->isAwardEligible($userId)
+                $eligible
             );
             if ($mark) {
                 // Only faucet-bound clamps mark the day: faucet exhaustion
