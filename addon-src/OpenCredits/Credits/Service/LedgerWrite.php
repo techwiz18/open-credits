@@ -53,10 +53,15 @@ class LedgerWrite
      * Returns 'ok' when written, or 'zero' (nothing to move), 'no_user' (a
      * leg's member is missing), 'currency_inactive' (unknown or inactive
      * currency) or 'insufficient' (the movement would breach the floor).
-     * Nothing is written on any verdict but 'ok'.
+     * Nothing is written on any verdict but 'ok'. On 'ok', $applied receives
+     * the quantized legs actually written, so callers can fire events with
+     * the committed amounts.
+     *
+     * @param array<int, array{user_id: int, amount: float, content_id: mixed}>|null $applied
      */
-    public function commit(array $movement): string
+    public function commit(array $movement, ?array &$applied = null): string
     {
+        $applied = null;
         $legs = isset($movement['legs']) && is_array($movement['legs']) ? $movement['legs'] : [];
         if (!$legs) {
             return 'zero';
@@ -169,6 +174,7 @@ class LedgerWrite
         // a failed commit but before rollback could memoise uncommitted rows.
         // Move to a post-commit hook if such a caller appears.
         $this->cache->invalidate();
+        $applied = $rows;
         return 'ok';
     }
 
