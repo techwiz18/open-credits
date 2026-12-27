@@ -7,9 +7,9 @@ namespace OpenCredits\Credits\Tests\Integration;
 use OpenCredits\Credits\Service\Transact;
 
 /**
- * The request cache stays fresh after a write: no caller clears it, and the
- * next read in the same request sees both write paths (the ledger module and
- * the legacy adjust) and the event rows the write invalidated.
+ * The request cache stays fresh after a write: the next read in the same
+ * request sees both write paths (the ledger module and adjust, which goes
+ * through it) and the event rows the write invalidated.
  */
 class RequestCacheTest extends IntegrationTestCase
 {
@@ -70,7 +70,7 @@ class RequestCacheTest extends IntegrationTestCase
         $this->assertSame(15.0, $this->cachedBalance());
     }
 
-    public function testLegacyAdjustRefreshesCachedBalances(): void
+    public function testAdjustRefreshesCachedBalances(): void
     {
         $this->assertSame(10.0, $this->cachedBalance());
 

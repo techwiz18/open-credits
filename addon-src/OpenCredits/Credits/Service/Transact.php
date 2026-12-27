@@ -5,9 +5,9 @@ namespace OpenCredits\Credits\Service;
 use XF\Service\AbstractService;
 
 /**
- * Single entry point for ALL balance changes.
- * Uses row lock + DB transaction, writes xf_oc_transaction log and
- * maintains xf_oc_balance; xf_user.oc_credits mirrors the primary currency.
+ * Façade for every money path. Balance changes, the xf_user.oc_credits mirror
+ * and xf_oc_transaction rows are authored only by Service/LedgerWrite.php;
+ * member mints also pass through Service/InflationMint.php.
  */
 class Transact extends AbstractService
 {
@@ -393,71 +393,6 @@ class Transact extends AbstractService
             $db->rollBack();
             throw $e;
         }
-    }
-
-    /**
-     * Whether applying $delta keeps the balance legal for the currency.
-     * Currencies with allow_negative off floor at zero. Must run inside a
-     * transaction holding the user's locks. Pass $allowNegative when the
-     * caller already fetched the currency row to save a query.
-     */
-    protected function allowsResultingBalance(int $userId, int $currencyId, float $delta, ?int $allowNegative = null): bool
-    {
-        $db = $this->db();
-        if ($allowNegative === null) {
-            $currency = $db->fetchRow(
-                'SELECT allow_negative FROM xf_oc_currency WHERE currency_id = ?',
-                $currencyId
-            );
-            if (!$currency) {
-                return false;
-            }
-            $allowNegative = (int)$currency['allow_negative'];
-        }
-        if ($allowNegative || $delta >= 0) {
-            // Positive deltas are always allowed: if a currency was switched
-            // from allow_negative to the floor-at-zero rule, members with a
-            // legacy negative balance can still earn their way back out.
-            return true;
-        }
-        $balance = (float)$db->fetchOne(
-            'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
-            [$userId, $currencyId]
-        );
-        return ($balance + $delta) >= 0;
-    }
-
-    /**
-     * Updates the cached balance row and, for the primary currency,
-     * the legacy xf_user.oc_credits column. Must run inside a transaction.
-     */
-    protected function applyBalanceDelta(int $userId, int $currencyId, float $amount): void
-    {
-        $db = $this->db();
-        $db->query(
-            'INSERT INTO xf_oc_balance (user_id, currency_id, balance) VALUES (?, ?, ?)'
-            . ' ON DUPLICATE KEY UPDATE balance = balance + VALUES(balance)',
-            [$userId, $currencyId, $amount]
-        );
-        if ($currencyId === $this->primaryCurrencyId()) {
-            $db->query(
-                'UPDATE xf_user SET oc_credits = oc_credits + ? WHERE user_id = ?',
-                [$amount, $userId]
-            );
-        }
-    }
-
-    /**
-     * Legacy faucet-row helper kept until the post-cutover cleanup lands.
-     * Both redeem() and adjust() now track through InflationMint.
-     */
-    protected function trackFaucetMint(int $userId, int $currencyId, int $dayStart, float $amount): void
-    {
-        $this->db()->query(
-            'INSERT INTO xf_oc_faucet (user_id, currency_id, day_start, amount) VALUES (?, ?, ?, ?)'
-            . ' ON DUPLICATE KEY UPDATE amount = amount + VALUES(amount)',
-            [$userId, $currencyId, $dayStart, $amount]
-        );
     }
 
     public function transfer(int $fromUserId, int $toUserId, float $amount, int $currencyId = 1): bool
@@ -1104,20 +1039,10 @@ class Transact extends AbstractService
                 // the user row then the balance row, cannot deadlock with this
                 // rebuild (which used to lock balances first).
                 $db->query('SELECT user_id FROM xf_user ORDER BY user_id FOR UPDATE');
-                $db->query('DELETE FROM xf_oc_balance');
                 // Live members only: ledger rows for deleted users stay as
                 // financial history but must not resurrect balance rows (the
                 // demurrage burn skips orphans the same way).
-                $stmt = $db->query(
-                    'INSERT INTO xf_oc_balance (user_id, currency_id, balance)'
-                    . ' SELECT combined.user_id, combined.currency_id, SUM(combined.amount) FROM ('
-                    . 'SELECT user_id, currency_id, balance AS amount FROM xf_oc_snapshot'
-                    . ' UNION ALL SELECT user_id, currency_id, amount FROM xf_oc_transaction'
-                    . ') AS combined INNER JOIN xf_user AS u ON u.user_id = combined.user_id'
-                    . ' GROUP BY combined.user_id, combined.currency_id'
-                );
-                $rows = (int)$stmt->rowsAffected();
-                $this->resyncPrimaryMirror(null, null);
+                $rows = $this->ledgerWrite()->rebuildBalances();
                 $db->commit();
             } catch (\Throwable $e) {
                 $db->rollBack();
@@ -1139,21 +1064,7 @@ class Transact extends AbstractService
                 'SELECT user_id FROM xf_user WHERE user_id > ? AND user_id <= ? ORDER BY user_id FOR UPDATE',
                 [$startAfterUserId, $endUserId]
             );
-            $db->query(
-                'DELETE FROM xf_oc_balance WHERE user_id > ? AND user_id <= ?',
-                [$startAfterUserId, $endUserId]
-            );
-            $stmt = $db->query(
-                'INSERT INTO xf_oc_balance (user_id, currency_id, balance)'
-                . ' SELECT combined.user_id, combined.currency_id, SUM(combined.amount) FROM ('
-                . 'SELECT user_id, currency_id, balance AS amount FROM xf_oc_snapshot WHERE user_id > ? AND user_id <= ?'
-                . ' UNION ALL SELECT user_id, currency_id, amount FROM xf_oc_transaction WHERE user_id > ? AND user_id <= ?'
-                . ') AS combined INNER JOIN xf_user AS u ON u.user_id = combined.user_id'
-                . ' GROUP BY combined.user_id, combined.currency_id',
-                [$startAfterUserId, $endUserId, $startAfterUserId, $endUserId]
-            );
-            $rows = (int)$stmt->rowsAffected();
-            $this->resyncPrimaryMirror($startAfterUserId, $endUserId);
+            $rows = $this->ledgerWrite()->rebuildBalances($startAfterUserId, $endUserId);
             $db->commit();
         } catch (\Throwable $e) {
             $db->rollBack();
@@ -1177,20 +1088,5 @@ class Transact extends AbstractService
             $next = $result['next'];
         } while ($next !== null);
         return $rows;
-    }
-
-    protected function resyncPrimaryMirror(?int $startAfterUserId, ?int $endUserId): void
-    {
-        $db = $this->db();
-        $primaryId = $this->primaryCurrencyId();
-        $sql = 'UPDATE xf_user u LEFT JOIN xf_oc_balance b ON b.user_id = u.user_id AND b.currency_id = ?'
-            . ' SET u.oc_credits = COALESCE(b.balance, 0)';
-        $params = [$primaryId];
-        if ($startAfterUserId !== null && $endUserId !== null) {
-            $sql .= ' WHERE u.user_id > ? AND u.user_id <= ?';
-            $params[] = $startAfterUserId;
-            $params[] = $endUserId;
-        }
-        $db->query($sql, $params);
     }
 }

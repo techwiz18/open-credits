@@ -3,7 +3,8 @@
 namespace OpenCredits\Credits\Service;
 
 /**
- * The one author of balance changes and ledger rows.
+ * The one runtime author of balance changes, the primary-currency mirror and
+ * ledger rows; only one-time Setup migrations sit outside it.
  *
  * A movement describes what moves: a currency, a trigger, a note, and one or
  * more legs (member + signed amount). commit() owns the how: user-row lock
@@ -193,6 +194,48 @@ class LedgerWrite
     }
 
     /**
+     * Recomputes cached balances for one user-id range (or every member when
+     * $endUserId is null) from snapshots plus the transaction log, then
+     * resyncs the primary-currency mirror. Must run inside the caller's
+     * transaction; the caller owns the user-row locks. Returns the number of
+     * balance rows rebuilt.
+     */
+    public function rebuildBalances(?int $startAfterUserId = null, ?int $endUserId = null): int
+    {
+        $db = $this->db;
+        $bounded = $startAfterUserId !== null && $endUserId !== null;
+        if ($bounded) {
+            $db->query(
+                'DELETE FROM xf_oc_balance WHERE user_id > ? AND user_id <= ?',
+                [$startAfterUserId, $endUserId]
+            );
+            $stmt = $db->query(
+                'INSERT INTO xf_oc_balance (user_id, currency_id, balance)'
+                . ' SELECT combined.user_id, combined.currency_id, SUM(combined.amount) FROM ('
+                . 'SELECT user_id, currency_id, balance AS amount FROM xf_oc_snapshot WHERE user_id > ? AND user_id <= ?'
+                . ' UNION ALL SELECT user_id, currency_id, amount FROM xf_oc_transaction WHERE user_id > ? AND user_id <= ?'
+                . ') AS combined INNER JOIN xf_user AS u ON u.user_id = combined.user_id'
+                . ' GROUP BY combined.user_id, combined.currency_id',
+                [$startAfterUserId, $endUserId, $startAfterUserId, $endUserId]
+            );
+        } else {
+            $db->query('DELETE FROM xf_oc_balance');
+            $stmt = $db->query(
+                'INSERT INTO xf_oc_balance (user_id, currency_id, balance)'
+                . ' SELECT combined.user_id, combined.currency_id, SUM(combined.amount) FROM ('
+                . 'SELECT user_id, currency_id, balance AS amount FROM xf_oc_snapshot'
+                . ' UNION ALL SELECT user_id, currency_id, amount FROM xf_oc_transaction'
+                . ') AS combined INNER JOIN xf_user AS u ON u.user_id = combined.user_id'
+                . ' GROUP BY combined.user_id, combined.currency_id'
+            );
+        }
+        $rows = (int)$stmt->rowsAffected();
+        $this->resyncPrimaryMirror($bounded ? $startAfterUserId : null, $bounded ? $endUserId : null);
+        $this->cache->invalidate();
+        return $rows;
+    }
+
+    /**
      * How many stored balances a lower precision would round. The balance
      * column keeps two decimals whatever the currency says, so the test is
      * the value's own round-trip at the new precision: a non-zero count
@@ -244,5 +287,23 @@ class LedgerWrite
                 [$amount, $userId]
             );
         }
+    }
+
+    /**
+     * Resyncs the primary-currency mirror from the rebuilt balance rows.
+     * Must run inside a transaction.
+     */
+    protected function resyncPrimaryMirror(?int $startAfterUserId, ?int $endUserId): void
+    {
+        $primaryId = (int)call_user_func($this->primaryCurrencyId);
+        $sql = 'UPDATE xf_user u LEFT JOIN xf_oc_balance b ON b.user_id = u.user_id AND b.currency_id = ?'
+            . ' SET u.oc_credits = COALESCE(b.balance, 0)';
+        $params = [$primaryId];
+        if ($startAfterUserId !== null && $endUserId !== null) {
+            $sql .= ' WHERE u.user_id > ? AND u.user_id <= ?';
+            $params[] = $startAfterUserId;
+            $params[] = $endUserId;
+        }
+        $this->db->query($sql, $params);
     }
 }

@@ -241,7 +241,29 @@ run_check balance-writes >/dev/null 2>&1
 rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "balance-writes accepted a direct write (rc=$rc)"
+printf '<?php $db->query("UPDATE xf_user u LEFT JOIN xf_oc_balance b ON b.user_id = u.user_id SET u.oc_credits = 0");\n' \
+  > "$repo/addon-src/OpenCredits/Credits/Service/Other.php"
+set +e
+run_check balance-writes >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "balance-writes accepted an aliased mirror write (rc=$rc)"
 rm -f "$repo/addon-src/OpenCredits/Credits/Service/Other.php"
+
+# Transact is no longer allowlisted: only LedgerWrite and Setup may write.
+printf '<?php $db->query("UPDATE xf_oc_balance SET balance = 1");\n' \
+  > "$repo/addon-src/OpenCredits/Credits/Service/Transact.php"
+set +e
+run_check balance-writes >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "balance-writes accepted a direct write in Transact (rc=$rc)"
+rm -f "$repo/addon-src/OpenCredits/Credits/Service/Transact.php"
+
+printf '<?php $db->query("INSERT INTO xf_oc_balance (user_id, currency_id, balance) VALUES (1, 1, 1)");\n' \
+  > "$repo/addon-src/OpenCredits/Credits/Setup.php"
+run_check balance-writes >/dev/null || fail "balance-writes rejected a Setup migration"
+rm -f "$repo/addon-src/OpenCredits/Credits/Setup.php"
 
 clear_logs
 run_check secrets >/dev/null || fail "secrets step failed"
