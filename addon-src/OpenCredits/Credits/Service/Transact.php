@@ -526,45 +526,24 @@ class Transact extends AbstractService
                     return false;
                 }
             }
-            // Quantize to the currency's smallest unit (see adjust()).
-            $currency = $db->fetchRow(
-                'SELECT decimals, active, allow_negative FROM xf_oc_currency WHERE currency_id = ?',
-                $currencyId
-            );
-            if (!$currency || !(int)$currency['active']) {
+            $applied = null;
+            $verdict = $this->ledgerWrite()->commit([
+                'currency_id' => $currencyId,
+                'trigger' => Ledger::TRIGGER_TRANSFER,
+                'overdraft' => 'never',
+                'legs' => [
+                    ['user_id' => $fromUserId, 'amount' => -$amount, 'content_id' => $toUserId],
+                    ['user_id' => $toUserId, 'amount' => $amount, 'content_id' => $fromUserId],
+                ],
+            ], $applied);
+            if ($verdict !== 'ok') {
                 $db->rollBack();
                 return false;
             }
-            $amount = round($amount, (int)$currency['decimals']);
-            if ($amount <= 0) {
-                $db->rollBack();
-                return false;
-            }
-            // Transfers never overdraw: the sender must cover the amount.
-            // (Admin adjustments via adjust() stay unrestricted by design.)
-            $senderBalance = (float)$db->fetchOne(
-                'SELECT COALESCE(balance, 0) FROM xf_oc_balance WHERE user_id = ? AND currency_id = ? FOR UPDATE',
-                [$fromUserId, $currencyId]
-            );
-            if ($senderBalance < $amount) {
-                $db->rollBack();
-                return false;
-            }
-            $this->applyBalanceDelta($fromUserId, $currencyId, -$amount);
-            $this->applyBalanceDelta($toUserId, $currencyId, $amount);
-            $now = \XF::$time;
-            $db->insert('xf_oc_transaction', [
-                'user_id' => $fromUserId, 'currency_id' => $currencyId,
-                'amount' => -$amount, 'trigger' => Ledger::TRIGGER_TRANSFER,
-                'content_id' => $toUserId, 'note' => '', 'log_date' => $now,
-            ]);
-            $db->insert('xf_oc_transaction', [
-                'user_id' => $toUserId, 'currency_id' => $currencyId,
-                'amount' => $amount, 'trigger' => Ledger::TRIGGER_TRANSFER,
-                'content_id' => $fromUserId, 'note' => '', 'log_date' => $now,
-            ]);
+            // LedgerWrite quantized the legs; post-commit hooks and the alert
+            // report what actually moved.
+            $amount = (float)$applied[1]['amount'];
             $db->commit();
-            $this->requestCache()->invalidate();
             $this->fireAdjustEvent([$fromUserId, $currencyId, -$amount, Ledger::TRIGGER_TRANSFER, $toUserId]);
             $this->fireAdjustEvent([$toUserId, $currencyId, $amount, Ledger::TRIGGER_TRANSFER, $fromUserId]);
             $sender = $this->app->em()->find('XF:User', $fromUserId);
