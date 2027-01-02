@@ -81,9 +81,9 @@ class BackfillRunner
      * Verdicts: `ok` (pass the state to step()), `no_events`,
      * `no_eligible_events`, or `inactive_currencies`.
      *
-     * The state holds `events` still to pay (with their terms as previewed),
-     * `scope_user_id`, the content `cutoff`, the `next` user-id boundary, and
-     * the `total`, `awarded` and `skipped` counts.
+     * The state holds `events` still to pay (with their terms as previewed and
+     * their content `cutoff`), `scope_user_id`, the `next` user-id boundary,
+     * and the `total`, `awarded` and `skipped` counts.
      *
      * @param int[] $eventIds
      * @return array{verdict: string, state: array<string, mixed>}
@@ -129,13 +129,15 @@ class BackfillRunner
                 $state = $this->resetState($eventId, $scopeUserId);
             }
             $event['backfill_id'] = (int)$state['backfill_id'];
+            // A reused, half-finished marker keeps the date its run started:
+            // anything newer may already have been paid by the live path.
+            $event['cutoff'] = (int)$state['started_date'];
             $queue[] = $event;
         }
 
         return ['verdict' => 'ok', 'state' => [
             'events' => $queue,
             'scope_user_id' => $scopeUserId,
-            'cutoff' => \XF::$time,
             'next' => 0,
             'total' => count($queue),
             'awarded' => 0,
@@ -147,58 +149,49 @@ class BackfillRunner
      * Pays batches until every event is done or time runs out, always at least
      * one. Site-wide runs pay one user-id range per batch so a huge forum
      * completes in small transactions; each batch commits its rows and its
-     * resume marker atomically. A batch that fails after others committed asks
-     * to be resumed so their counts are kept; one that fails first thing
-     * throws. Ledger writes keep balances current, so nothing is rebuilt.
+     * resume marker atomically, and then goes to $onBatch so the caller can
+     * keep the counts even if a later batch dies. Ledger writes keep balances
+     * current, so nothing is rebuilt.
      *
      * @param array<string, mixed> $state From start() or the previous step.
      * @return array{done: bool, state: array<string, mixed>}
      */
-    public function step(array $state, float $maxRunTime, int $batchSize = 5000): array
+    public function step(array $state, float $maxRunTime, int $batchSize = 5000, ?callable $onBatch = null): array
     {
         $batchSize = max(1, min(5000, $batchSize));
         $started = microtime(true);
-        $progressed = false;
         while ($state['events']) {
-            if ($progressed && microtime(true) - $started >= $maxRunTime) {
-                return ['done' => false, 'state' => $state];
-            }
             $event = $state['events'][0];
-            try {
-                $batch = $this->runBatch(
-                    $event,
-                    (int)$state['scope_user_id'],
-                    (int)$state['next'],
-                    $batchSize,
-                    (int)$event['backfill_id'],
-                    (int)$state['cutoff']
-                );
-                if ($batch['next'] === null) {
-                    $this->db->update(
-                        'xf_oc_backfill',
-                        ['completed_date' => \XF::$time, 'last_user_id' => 0],
-                        'backfill_id = ?',
-                        [(int)$event['backfill_id']]
-                    );
-                }
-            } catch (\Throwable $e) {
-                if (!$progressed) {
-                    throw $e;
-                }
-                \XF::logException($e, false, 'OpenCredits backfill paused: ');
-                return ['done' => false, 'state' => $state];
-            }
+            $batch = $this->runBatch(
+                $event,
+                (int)$state['scope_user_id'],
+                (int)$state['next'],
+                $batchSize,
+                (int)$event['backfill_id'],
+                (int)$event['cutoff']
+            );
             $state['awarded'] += $batch['rows'];
             if ($batch['next'] === null) {
+                $this->db->update(
+                    'xf_oc_backfill',
+                    ['completed_date' => \XF::$time, 'last_user_id' => 0],
+                    'backfill_id = ?',
+                    [(int)$event['backfill_id']]
+                );
                 array_shift($state['events']);
                 $state['next'] = 0;
             } else {
                 $state['next'] = $batch['next'];
             }
-            $progressed = true;
+            if ($onBatch) {
+                $onBatch($state);
+            }
+            if (microtime(true) - $started >= $maxRunTime) {
+                break;
+            }
         }
 
-        return ['done' => true, 'state' => $state];
+        return ['done' => !$state['events'], 'state' => $state];
     }
 
     /**

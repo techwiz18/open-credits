@@ -46,21 +46,27 @@ class HistoryPruneTest extends TestCase
         $this->assertSame([], $prune->calls, 'No batch runs without a usable cutoff.');
     }
 
-    public function testStepKeepsTheCountsOfBatchesCommittedBeforeAFailure(): void
+    public function testStepHandsOverEachCommittedBatchBeforeALaterOneFails(): void
     {
         $prune = $this->prune(100, [
             ['snapshots' => 1, 'deleted' => 50, 'next' => 5000],
             new \RuntimeException('lock wait timeout'),
         ]);
+        $saved = [];
 
-        $result = $prune->step($prune->start(7), 60);
+        try {
+            $prune->step($prune->start(7), 60, 5000, static function (array $state) use (&$saved): void {
+                $saved[] = $state;
+            });
+            $this->fail('The failure reaches the caller.');
+        } catch (\RuntimeException $e) {
+            $this->assertSame('lock wait timeout', $e->getMessage());
+        }
 
-        $this->assertFalse($result['done']);
-        $this->assertSame(50, $result['state']['deleted']);
-        $this->assertSame(5000, $result['state']['next']);
+        $this->assertSame([['cutoff' => 100, 'next' => 5000, 'snapshots' => 1, 'deleted' => 50]], $saved);
     }
 
-    public function testStepReportsAFailureThatMadeNoProgress(): void
+    public function testStepReportsAFailureOnTheFirstBatch(): void
     {
         $prune = $this->prune(100, [new \RuntimeException('lock wait timeout')]);
 

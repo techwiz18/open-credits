@@ -22,7 +22,12 @@ abstract class ToolRun extends AbstractJob
 
     public function run($maxRunTime)
     {
-        $result = $this->step($this->data['state'], (float)$maxRunTime);
+        // Saved after every batch: a killed or failed request would otherwise
+        // lose the counts of the batches it had already committed.
+        $result = $this->step($this->data['state'], (float)$maxRunTime, function (array $state): void {
+            $this->data['state'] = $state;
+            $this->saveIncrementalData();
+        });
         $this->data['state'] = $result['state'];
         if (!$result['done']) {
             return $this->resume();
@@ -34,12 +39,12 @@ abstract class ToolRun extends AbstractJob
     }
 
     /**
-     * One time-limited step of the module.
+     * One time-limited step of the module, calling $onBatch after each batch.
      *
      * @param array<string, mixed> $state
      * @return array{done: bool, state: array<string, mixed>}
      */
-    abstract protected function step(array $state, float $maxRunTime): array;
+    abstract protected function step(array $state, float $maxRunTime, callable $onBatch): array;
 
     /**
      * The counts the tool's result page shows.

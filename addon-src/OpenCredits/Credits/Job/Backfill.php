@@ -9,9 +9,9 @@ class Backfill extends ToolRun
 {
     public const KEY = 'ocBackfill';
 
-    protected function step(array $state, float $maxRunTime): array
+    protected function step(array $state, float $maxRunTime, callable $onBatch): array
     {
-        return $this->transact()->backfillRunner()->step($state, $maxRunTime);
+        return $this->transact()->backfillRunner()->step($state, $maxRunTime, 5000, $onBatch);
     }
 
     protected function finish(array $state): array

@@ -75,7 +75,7 @@ class RebuildBalancesTest extends IntegrationTestCase
         $expected = $this->transact->rebuildAllBalancesFully();
         $jobs = \XF::app()->jobManager();
 
-        $jobs->enqueueUnique(Rebuild::KEY, Rebuild::class, ['state' => ['next' => 0, 'rows' => 0]]);
+        $jobs->enqueueUnique(Rebuild::KEY, Rebuild::class, ['state' => $this->transact->rebuildStart()]);
         $jobs->runUnique(Rebuild::KEY, 8);
 
         $this->assertEmpty($jobs->getUniqueJob(Rebuild::KEY), 'A small forum finishes in one run.');
@@ -87,7 +87,7 @@ class RebuildBalancesTest extends IntegrationTestCase
     {
         $expected = $this->transact->rebuildAllBalancesFully();
 
-        $state = ['next' => 0, 'rows' => 0];
+        $state = $this->transact->rebuildStart();
         $steps = 0;
         do {
             $result = $this->transact->rebuildStep($state, 0, 1);

@@ -11,9 +11,9 @@ class Prune extends ToolRun
 
     protected $defaultData = ['state' => [], 'days' => 0];
 
-    protected function step(array $state, float $maxRunTime): array
+    protected function step(array $state, float $maxRunTime, callable $onBatch): array
     {
-        return $this->transact()->historyPrune()->step($state, $maxRunTime);
+        return $this->transact()->historyPrune()->step($state, $maxRunTime, 5000, $onBatch);
     }
 
     protected function finish(array $state): array

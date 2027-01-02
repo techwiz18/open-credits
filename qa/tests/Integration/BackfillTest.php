@@ -360,6 +360,37 @@ class BackfillTest extends TestCase
         $this->assertEmpty($jobs->getUniqueJob($key), 'The job completes.');
     }
 
+    public function testAHalfFinishedMarkerKeepsItsOriginalCutoff(): void
+    {
+        $post = $this->db->fetchRow(
+            'SELECT p.user_id, p.post_date FROM xf_post AS p'
+            . ' INNER JOIN xf_thread AS t ON t.thread_id = p.thread_id'
+            . " WHERE t.title = 'OC seed thread' AND p.position > 0 AND p.message_state = 'visible'"
+            . ' ORDER BY p.post_id LIMIT 1'
+        );
+        if (!$post) {
+            $this->markTestSkipped('Seeded reply missing: run ./scripts/dev.sh test seed.');
+        }
+        // A cancelled run (or one left by an older release) that started
+        // before this post existed.
+        $this->db->insert('xf_oc_backfill', [
+            'event_id' => $this->eventId,
+            'user_id' => (int)$post['user_id'],
+            'last_user_id' => 0,
+            'started_date' => (int)$post['post_date'],
+            'completed_date' => 0,
+        ]);
+        $older = (int)$this->db->fetchOne(
+            'SELECT COUNT(*) FROM xf_post WHERE user_id = ? AND post_date < ?',
+            [$post['user_id'], $post['post_date']]
+        );
+
+        $this->backfill([$this->eventId], (int)$post['user_id'], false);
+
+        $this->assertSame(0, $older, 'The seeded author has nothing older than the marker.');
+        $this->assertSame(0.0, $this->backfilledAmount((int)$post['user_id']));
+    }
+
     /**
      * A whole run in one go, as an admin who never closes the page sees it.
      *

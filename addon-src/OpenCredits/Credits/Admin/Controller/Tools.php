@@ -85,8 +85,11 @@ class Tools extends AbstractController
     {
         $this->assertPostOnly();
 
+        /** @var Transact $svc */
+        $svc = $this->service('OpenCredits\Credits:Transact');
+
         return $this->pendingRun('rebuild')
-            ?? $this->queueRun('rebuild', ['state' => ['next' => 0, 'rows' => 0]]);
+            ?? $this->queueRun('rebuild', ['state' => $svc->rebuildStart()]);
     }
 
     public function actionBackfill(): \XF\Mvc\Reply\AbstractReply

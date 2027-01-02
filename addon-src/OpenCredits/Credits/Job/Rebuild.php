@@ -9,9 +9,9 @@ class Rebuild extends ToolRun
 {
     public const KEY = 'ocRebuild';
 
-    protected function step(array $state, float $maxRunTime): array
+    protected function step(array $state, float $maxRunTime, callable $onBatch): array
     {
-        return $this->transact()->rebuildStep($state, $maxRunTime);
+        return $this->transact()->rebuildStep($state, $maxRunTime, 5000, $onBatch);
     }
 
     protected function finish(array $state): array

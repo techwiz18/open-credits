@@ -949,35 +949,34 @@ class Transact extends AbstractService
     }
 
     /**
-     * Rebuild ranges until finished or out of time, always at least one. A
-     * range that fails after others committed asks to be resumed so their row
-     * count is kept; one that fails first thing throws.
+     * @return array{next: int, rows: int} State for a new resumable rebuild.
+     */
+    public function rebuildStart(): array
+    {
+        return ['next' => 0, 'rows' => 0];
+    }
+
+    /**
+     * Rebuild ranges until finished or out of time, always at least one. Each
+     * committed range goes to $onBatch so the caller can keep the row count
+     * even if a later range dies.
      *
-     * @param array{next: int, rows: int} $state Start with both at 0.
+     * @param array{next: int, rows: int} $state From rebuildStart() or the previous step.
      * @return array{done: bool, state: array{next: int, rows: int}}
      */
-    public function rebuildStep(array $state, float $maxRunTime, int $batchSize = 5000): array
+    public function rebuildStep(array $state, float $maxRunTime, int $batchSize = 5000, ?callable $onBatch = null): array
     {
         $started = microtime(true);
-        $progressed = false;
         do {
-            try {
-                $result = $this->rebuildAllBalances($state['next'], $batchSize);
-            } catch (\Throwable $e) {
-                if (!$progressed) {
-                    throw $e;
-                }
-                \XF::logException($e, false, 'OpenCredits rebuild paused: ');
-                return ['done' => false, 'state' => $state];
-            }
+            $result = $this->rebuildAllBalances($state['next'], $batchSize);
             $state['rows'] += $result['rows'];
-            if ($result['next'] === null) {
-                return ['done' => true, 'state' => $state];
+            $done = $result['next'] === null;
+            $state['next'] = $result['next'] ?? $state['next'];
+            if ($onBatch) {
+                $onBatch($state);
             }
-            $state['next'] = $result['next'];
-            $progressed = true;
-        } while (microtime(true) - $started < $maxRunTime);
+        } while (!$done && microtime(true) - $started < $maxRunTime);
 
-        return ['done' => false, 'state' => $state];
+        return ['done' => $done, 'state' => $state];
     }
 }

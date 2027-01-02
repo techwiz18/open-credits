@@ -47,7 +47,7 @@ class HistoryPrune
     }
 
     /**
-     * What run() would delete for a retention window: rows per currency.
+     * What a run would delete for a retention window: rows per currency.
      * Bounded to member rows (`user_id > 0`) like prune(), so the preview can
      * never count a row the run will not touch.
      *
@@ -89,40 +89,31 @@ class HistoryPrune
     }
 
     /**
-     * Prune batches until finished or out of time, always at least one. A
-     * batch that fails after others committed asks to be resumed so their
-     * counts are kept; a batch that fails first thing throws.
+     * Prune batches until finished or out of time, always at least one. Each
+     * committed batch goes to $onBatch so the caller can keep the counts even
+     * if a later batch dies.
      *
      * @param array{cutoff: int, next: int, snapshots: int, deleted: int} $state
      * @return array{done: bool, state: array{cutoff: int, next: int, snapshots: int, deleted: int}}
      */
-    public function step(array $state, float $maxRunTime, int $batchSize = 5000): array
+    public function step(array $state, float $maxRunTime, int $batchSize = 5000, ?callable $onBatch = null): array
     {
         if ($state['cutoff'] <= 0) {
             return ['done' => true, 'state' => $state];
         }
         $started = microtime(true);
-        $progressed = false;
         do {
-            try {
-                $result = $this->prune($state['cutoff'], $state['next'], $batchSize);
-            } catch (\Throwable $e) {
-                if (!$progressed) {
-                    throw $e;
-                }
-                \XF::logException($e, false, 'OpenCredits prune paused: ');
-                return ['done' => false, 'state' => $state];
-            }
+            $result = $this->prune($state['cutoff'], $state['next'], $batchSize);
             $state['snapshots'] += $result['snapshots'];
             $state['deleted'] += $result['deleted'];
-            if ($result['next'] === null) {
-                return ['done' => true, 'state' => $state];
+            $done = $result['next'] === null;
+            $state['next'] = $result['next'] ?? $state['next'];
+            if ($onBatch) {
+                $onBatch($state);
             }
-            $state['next'] = $result['next'];
-            $progressed = true;
-        } while (microtime(true) - $started < $maxRunTime);
+        } while (!$done && microtime(true) - $started < $maxRunTime);
 
-        return ['done' => false, 'state' => $state];
+        return ['done' => $done, 'state' => $state];
     }
 
     /**
