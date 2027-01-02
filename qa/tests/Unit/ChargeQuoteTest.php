@@ -40,6 +40,7 @@ class ChargeQuoteTest extends TestCase
             'price' => 5.0,
             'balance' => 20.0,
             'unlocks' => 0,
+            'earned' => 0.0,
         ], $this->charge()->quote($this->post(), $this->member()));
     }
 
@@ -101,12 +102,24 @@ class ChargeQuoteTest extends TestCase
         $this->assertSame(50.0, $quote['price']);
     }
 
-    public function testAuthorSeesThePostUnlockCount(): void
+    public function testAuthorSeesTheUnlockCountAndWhatWasPaid(): void
     {
-        $quote = $this->charge(['count' => 4])->quote($this->post(), $this->member(['user_id' => 2]));
+        $quote = $this->charge(['count' => 4, 'total' => '14.00'])
+            ->quote($this->post(), $this->member(['user_id' => 2]));
 
         $this->assertSame(4, $quote['unlocks']);
+        $this->assertSame(14.0, $quote['earned']);
         $this->assertSame(5.0, $quote['price']);
+    }
+
+    public function testEarlierSalesStillCountWhenThePostHasNoValidPrice(): void
+    {
+        $quote = $this->charge(['count' => 2, 'total' => '8.00', 'saved' => []])
+            ->quote($this->post(), $this->member(['user_id' => 2]));
+
+        $this->assertNull($quote['price']);
+        $this->assertSame(2, $quote['unlocks']);
+        $this->assertSame(8.0, $quote['earned']);
     }
 
     public function testOutsideForumPostsOnlyViewPermissionMatters(): void
@@ -186,14 +199,17 @@ class ChargeQuoteTest extends TestCase
                 if (str_contains($sql, 'xf_oc_currency')) {
                     return ['decimals' => 2, 'active' => $this->world['active'] ?? 1];
                 }
+                if (str_contains($sql, 'xf_oc_charge')) {
+                    return [
+                        'unlocks' => $this->world['count'] ?? 0,
+                        'total' => $this->world['total'] ?? null,
+                    ];
+                }
                 return ['user_state' => 'valid', 'is_banned' => $this->world['author_banned'] ?? 0];
             }
 
             public function fetchOne($sql, array $params = [])
             {
-                if (str_contains($sql, 'COUNT(*)')) {
-                    return $this->world['count'] ?? 0;
-                }
                 return !empty($this->world['paid']) ? 1 : null;
             }
 

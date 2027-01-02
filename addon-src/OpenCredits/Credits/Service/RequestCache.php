@@ -26,8 +26,8 @@ final class RequestCache
     /** @var array<string, float|null> */
     protected array $prices = [];
 
-    /** @var array<string, int> */
-    protected array $unlockCounts = [];
+    /** @var array<string, array{count: int, total: float}> */
+    protected array $unlockStats = [];
 
     protected ?int $primaryCurrencyId = null;
 
@@ -56,7 +56,7 @@ final class RequestCache
         $this->balances = [];
         $this->eventRows = [];
         $this->prices = [];
-        $this->unlockCounts = [];
+        $this->unlockStats = [];
         $this->primaryCurrencyId = null;
         $this->contentCharge = null;
     }
@@ -122,14 +122,15 @@ final class RequestCache
     }
 
     /**
-     * @param callable(): int $load
+     * @param callable(): array{count: int, total: float} $load
+     * @return array{count: int, total: float}
      */
-    public function unlockCount(string $key, callable $load): int
+    public function unlockStats(string $key, callable $load): array
     {
-        if (!array_key_exists($key, $this->unlockCounts)) {
-            $this->unlockCounts[$key] = $load();
+        if (!array_key_exists($key, $this->unlockStats)) {
+            $this->unlockStats[$key] = $load();
         }
-        return $this->unlockCounts[$key];
+        return $this->unlockStats[$key];
     }
 
     /**

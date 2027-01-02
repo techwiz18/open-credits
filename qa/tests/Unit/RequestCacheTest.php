@@ -53,9 +53,9 @@ class RequestCacheTest extends TestCase
             $loads['price']++;
             return 5.0;
         };
-        $unlock = function () use (&$loads): int {
+        $unlock = function () use (&$loads): array {
             $loads['unlock']++;
-            return 3;
+            return ['count' => 3, 'total' => 12.0];
         };
         $charge = function () use (&$loads): ContentCharge {
             $loads['charge']++;
@@ -76,7 +76,7 @@ class RequestCacheTest extends TestCase
             $cache->eventRows('post', $events),
             $cache->primaryCurrencyId($primary),
             $cache->price('post:1', $price),
-            $cache->unlockCount('post:1', $unlock),
+            $cache->unlockStats('post:1', $unlock),
             $cache->contentCharge($charge),
         ];
         // A second read is a cache hit: no loader runs again.
@@ -84,7 +84,7 @@ class RequestCacheTest extends TestCase
         $cache->eventRows('post', $events);
         $cache->primaryCurrencyId($primary);
         $cache->price('post:1', $price);
-        $cache->unlockCount('post:1', $unlock);
+        $cache->unlockStats('post:1', $unlock);
         $cache->contentCharge($charge);
         $this->assertSame(array_fill_keys(array_keys($loads), 1), $loads);
 
@@ -94,7 +94,7 @@ class RequestCacheTest extends TestCase
         $this->assertSame([['event_id' => 1]], $cache->eventRows('post', $events));
         $this->assertSame(1, $cache->primaryCurrencyId($primary));
         $this->assertSame(5.0, $cache->price('post:1', $price));
-        $this->assertSame(3, $cache->unlockCount('post:1', $unlock));
+        $this->assertSame(['count' => 3, 'total' => 12.0], $cache->unlockStats('post:1', $unlock));
         $this->assertNotSame($first[5], $cache->contentCharge($charge));
         $this->assertSame(array_fill_keys(array_keys($loads), 2), $loads);
     }

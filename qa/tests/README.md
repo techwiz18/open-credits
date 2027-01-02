@@ -117,7 +117,7 @@ Covered today:
   `LedgerWrite`: one two-leg movement, quantized charge row and events, verdict
   mapping, and inactive/zero-rounded prices refused before `already_paid`.
 - `ChargeQuoteTest` (unit) — the charge quote: every verdict and cannot-buy
-  reason, saved versus block price, the author unlock count, the
+  reason, saved versus block price, the author's unlock count and earnings, the
   outside-forum-posts rule, and every `unlock()` status (including a changed
   price and the pre-purchase guard).
 - `ChargeAccessTest` (unit) — the pure verdict matrix (`denied` → `author` →

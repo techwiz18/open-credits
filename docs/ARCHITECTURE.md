@@ -18,14 +18,14 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Service/EarnAlert.php` | **The one earn-alert owner**: builds the `oc_earn` `xf_user_alert` payload (`amount`, `currency_id`, `currency_title`, `prefix`, `suffix`, `decimals`, `reason`) from explicit amount and currency facts, rounds to the currency decimals, defaults the reason from the trigger label, applies the global `ocSendEarnAlerts` option, and sends via `XF:UserAlert::alertFromUser` without ever throwing. Award alerts (when the event's `send_alert` flag is set) and transfer alerts both go through it; transfers pass explicit facts instead of fabricating an event row |
 | `Service/LedgerWrite.php` | **The one runtime author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; `rebuildBalances()` recomputes cached balances and the mirror for rebuilds, and `purgeBalance()` drops a deleted member's row. Callers own the transaction and the post-commit event, and every write drops the request cache. Only one-time `Setup` migrations write balances outside it |
 | `Service/InflationMint.php` | **The shared member-mint seam in front of `LedgerWrite`**: owns inflation settings and applicability, the locked balance and daily-faucet allowance reads, the clamp verdict, the `LedgerWrite::commit()` call, and the faucet row recorded inside the caller's transaction only after a successful commit. Redeem uses its all-or-nothing mode; member-facing adjustments use its partial-credit mode and track the faucet ledger whenever inflation is enabled (trusted adjustments bypass inflation). Callers own the transaction, user/code locks and post-commit event |
-| `Service/RequestCache.php` | **The one request-scoped memo**: balance rows, active event rows, the primary currency id, the charge price/unlock-count state and the per-request `ContentCharge` instance. Writes call `invalidate()`; tests call `reset()` |
+| `Service/RequestCache.php` | **The one request-scoped memo**: balance rows, active event rows, the primary currency id, the charge price/unlock-stats state and the per-request `ContentCharge` instance. Writes call `invalidate()`; tests call `reset()` |
 | `Service/Ledger.php` | Ledger vocabulary: the one trigger-label map (`label()`, award-only `eventTriggers()`), trigger constants, and stored markers (`NOTE_BACKFILL`, `NOTE_REACTION_PREFIX`) shared by history, alerts, and the prune guard |
 | `Service/AccountStanding.php` | **The one account-standing rule**: four verdicts (earn, receive, send, unlock) over one state table, pure so every money path reads the same decision |
 | `Service/WalletView.php` | **The one wallet view**: viewable currencies, selection order (requested → primary → lowest id), the viewer's balance, show flags, pager/switch/form URLs, amount step, and wallet-vs-member-tab mode. The controller, `XF/Entity/User` getters, the widget and both wallet templates read it |
 | `Service/DemurrageRunner.php` | Demurrage pass lifecycle behind `run(batchSize, force, budget) → busy / done / resume`; owns the burn math (`burn()`) and the "pass can run" verdict, so preview and the pass share one formula; burns and orphan purges go through the `LedgerWrite` module supplied by `Transact` |
 | `Service/BackfillRunner.php` | Historical-backfill lifecycle behind `preview()`, `start(eventIds, scope, force) → ok / no_events / no_eligible_events / inactive_currencies` (resets markers) and `step(state, maxRunTime, batchSize, onBatch) → done or resume`; owns the candidate query, the content cutoff (only content created before the run, or the half-finished marker it resumes, started), the `AwardScope` tally, the batch loop and the resume/completion marker, so preview and the run share one query; ledger rows go through the `LedgerWrite` module supplied by `Transact` |
 | `Service/HistoryPrune.php` | **The one history-prune module**: `preview()`, `start(days)` (fixes the cutoff) and `step(state, maxRunTime, batchSize, onBatch) → done or resume` over one `deletable()` predicate and one current-day cutoff; batches per-member snapshots; `Transact::pruneHistory()` (one batch) and the admin Tools preview/run both go through it |
-| `Service/ContentCharge.php` | `[charge]` premium-content module: the one access verdict (built on `ChargeAccess`), the **charge quote** and `unlock()` that render and the unlock POST act on, parser-based post price (highest valid block), idempotent per-(content, member, currency) purchase (charge row plus one two-leg `LedgerWrite` movement), paid/unlock-count reads, orphan unlock-row purge, and the per-request prior-purchase memo |
+| `Service/ContentCharge.php` | `[charge]` premium-content module: the one access verdict (built on `ChargeAccess`), the **charge quote** and `unlock()` that render and the unlock POST act on, parser-based post price (highest valid block), idempotent per-(content, member, currency) purchase (charge row plus one two-leg `LedgerWrite` movement), paid/unlock-count/unlock-stats reads, orphan unlock-row purge, and the per-request prior-purchase memo |
 | `Service/ChargeAccess.php` | **The one charge-access verdict table**: `denied` → `author` → `staff` → `bypass` → `paid` → `locked`, pure so render and unlock share one answer |
 | `Service/ChargeRedactor.php` | **The one way charged text is removed** from a message, on XenForo's parser tree |
 | `XF/Str/Formatter.php`, `XF/Entity/Post.php`, `XF/Search/Data/Post.php`, `XF/Search/Data/Thread.php` | Class extensions that apply `ChargeRedactor` to snippets and quotes, the API `message`, and the search index |
@@ -280,7 +280,7 @@ change fires the `oc_credits_adjust` code event with
   the post content until the reader pays X of the primary currency. Render and
   the unlock POST act on one **charge quote**,
   `ContentCharge::quote($post, $visitor, $blockOption)`: the access verdict,
-  the currency, price, balance and unlock count as plain values, and, for a
+  the currency, price, balance and the author's unlock count and earnings as plain values, and, for a
   locked member, why they cannot buy. Outside forum posts it answers only
   `bypass` (guests and `ocView`) or `denied`. The verdict comes from the pure
   `ChargeAccess` table in this priority: `denied` (non-exempt member without
@@ -305,7 +305,8 @@ change fires the `oc_credits_adjust` code event with
   older customised template, skips the check), and runs the flood check only
   before calling `purchase()`. One purchase per (post, member) unlocks every
   block. The author sees one "Members unlocked: N · total earned" line per
-  post. `Transact::contentCharge()` returns one module per request from the
+  post, counting every unlock in the currency being charged, at any price,
+  and summing what the buyers paid. `Transact::contentCharge()` returns one module per request from the
   request cache; it memoises each member's prior-purchase answer per content,
   and a committed purchase invalidates the cache so an integrator purchase is
   visible to the next render.
@@ -359,7 +360,7 @@ change fires the `oc_credits_adjust` code event with
   ways: the instance injected into a class that owns writes (e.g. `LedgerWrite`)
   and `RequestCache::instance()` via `Transact::requestCache()` for read paths.
   It holds balance rows, event rows, the primary currency id, the charge
-  price/unlock-count state and the one `ContentCharge` instance. Production
+  price/unlock-stats state and the one `ContentCharge` instance. Production
   writes call `invalidate()` from `LedgerWrite::commit()`/`purgeBalance()`/
   `rebuildBalances()`, the `Transact` adjust/redeem/rebuild post-commit paths,
   `HistoryPrune::prune()`, and the admin currency switch, so a new write path
@@ -370,7 +371,7 @@ change fires the `oc_credits_adjust` code event with
   inside the cache, and a
   purchase writes through `LedgerWrite::commit()`, which invalidates the cache
   so the next access check is DB-fresh.
-  The charge quote reads the post price and unlock count through the same
+  The charge quote reads the post price and unlock stats through the same
   cache.
 * Id-list parsing (JSON columns, comma-separated form input) lives in exactly
   one place: `CreditEvent::decodeIdList()`. Do not add local copies.

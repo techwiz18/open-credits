@@ -151,7 +151,7 @@ class ContentCharge
      * @param string|null $option The block's own price, shown when the post
      *        has no valid saved price
      *
-     * @return array{verdict: string, reason: ?string, currency_id: int, price: ?float, balance: ?float, unlocks: int}
+     * @return array{verdict: string, reason: ?string, currency_id: int, price: ?float, balance: ?float, unlocks: int, earned: float}
      */
     public function quote($content, $visitor, ?string $option = null): array
     {
@@ -163,6 +163,7 @@ class ContentCharge
             'price' => null,
             'balance' => null,
             'unlocks' => 0,
+            'earned' => 0.0,
         ];
 
         if (!is_object($content)
@@ -192,13 +193,10 @@ class ContentCharge
         }
 
         if ($isAuthor) {
-            if ($quote['price'] !== null) {
-                $quote['unlocks'] = $this->memoUnlockCount(
-                    'post',
-                    (int)$content->getEntityId(),
-                    $currencyId,
-                    $quote['price']
-                );
+            if ($currency) {
+                $stats = $this->memoUnlockStats('post', (int)$content->getEntityId(), $currencyId);
+                $quote['unlocks'] = $stats['count'];
+                $quote['earned'] = $stats['total'];
             }
             return $quote;
         }
@@ -344,11 +342,12 @@ class ContentCharge
         return self::amountsInMessage($message);
     }
 
-    protected function memoUnlockCount(string $contentType, int $contentId, int $currencyId, float $amount): int
+    /** @return array{count: int, total: float} */
+    protected function memoUnlockStats(string $contentType, int $contentId, int $currencyId): array
     {
-        $key = $contentType . ':' . $contentId . ':' . $currencyId . ':' . sprintf('%.2f', $amount);
-        return RequestCache::instance()->unlockCount($key, function () use ($contentType, $contentId, $currencyId, $amount): int {
-            return $this->unlockCount($contentType, $contentId, $currencyId, $amount);
+        $key = $contentType . ':' . $contentId . ':' . $currencyId;
+        return RequestCache::instance()->unlockStats($key, function () use ($contentType, $contentId, $currencyId): array {
+            return $this->unlockStats($contentType, $contentId, $currencyId);
         });
     }
 
@@ -551,10 +550,7 @@ class ContentCharge
         return (bool)$this->db->fetchOne($sql, $params);
     }
 
-    /**
-     * Number of members who have unlocked a content item at a given price.
-     * Intended for the author-facing stats line.
-     */
+    /** Number of members who have unlocked a content item at a given price. */
     public function unlockCount(string $contentType, int $contentId, int $currencyId, float $amount): int
     {
         if ($contentId <= 0 || $contentType === '') {
@@ -565,6 +561,25 @@ class ContentCharge
             . ' AND currency_id = ? AND amount = ?',
             [$contentType, $contentId, $currencyId, $amount]
         );
+    }
+
+    /**
+     * Every unlock of a content item in one currency, whatever price each
+     * buyer paid, and the sum of what they paid. For the author's stats line.
+     *
+     * @return array{count: int, total: float}
+     */
+    protected function unlockStats(string $contentType, int $contentId, int $currencyId): array
+    {
+        $row = $this->db->fetchRow(
+            'SELECT COUNT(*) AS unlocks, SUM(amount) AS total FROM xf_oc_charge'
+            . ' WHERE content_type = ? AND content_id = ? AND currency_id = ?',
+            [$contentType, $contentId, $currencyId]
+        );
+        return [
+            'count' => (int)($row['unlocks'] ?? 0),
+            'total' => (float)($row['total'] ?? 0),
+        ];
     }
 
     /**
