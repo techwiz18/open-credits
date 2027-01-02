@@ -16,7 +16,7 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Service/Earning.php` | **The one award decision chain**: takes an `EarningContext` with raw event facts (visibility, first-post, insert/update transition, counted/self reaction) and owns event eligibility, forum/group scope, daily caps, dedupe keys, inflation/faucet clamp requests and deciding whether a flagged award alerts (delegating the payload and send to `EarnAlert`). Account standing is enforced by the shared award write on the same locked user row as the ledger movement. Also owns daily-login eligibility (standing and registration-day suppression from the locked user row), the lock/recheck, the award, and the faucet-bound claim marker. `Transact::awardByTrigger()`, `Transact::award()` and `Transact::awardDailyLoginIfNeeded()` delegate here |
 | `Service/EarningContext.php` | Immutable award context: trigger, member, content, node, group ids, dedupe key, and raw event facts (`isVisible`, `isFirstPost`, `isInsert`, `wasVisible`, `isCounted`, `isSelfReaction`) defaulting to a visible, counted, non-self insert that is not a first post |
 | `Service/EarnAlert.php` | **The one earn-alert owner**: builds the `oc_earn` `xf_user_alert` payload (`amount`, `currency_id`, `currency_title`, `prefix`, `suffix`, `decimals`, `reason`) from explicit amount and currency facts, rounds to the currency decimals, defaults the reason from the trigger label, applies the global `ocSendEarnAlerts` option, and sends via `XF:UserAlert::alertFromUser` without ever throwing. Award alerts (when the event's `send_alert` flag is set) and transfer alerts both go through it; transfers pass explicit facts instead of fabricating an event row |
-| `Service/LedgerWrite.php` | **The one runtime author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; `rebuildBalances()` recomputes cached balances and the mirror for rebuilds, and `purgeBalance()` drops a deleted member's row. Callers own the transaction and the post-commit event, and every write drops the request cache. Only one-time `Setup` migrations write balances outside it |
+| `Service/LedgerWrite.php` | **The one runtime author of balance changes and ledger rows.** `commit(movement)` owns user-row lock order, currency precision, the overdraw policy, `xf_oc_balance`, the `oc_credits` mirror, and the `xf_oc_transaction` row shape; `rebuildBalances()` recomputes cached balances and the mirror for rebuilds, `recopyPrimaryMirror()` copies the stored balances of a newly switched primary into the mirror, and `purgeBalance()` drops a deleted member's row. Callers own the transaction and the post-commit event, and every write drops the request cache. Only one-time `Setup` migrations write balances outside it |
 | `Service/InflationMint.php` | **The shared member-mint seam in front of `LedgerWrite`**: owns inflation settings and applicability, the locked balance and daily-faucet allowance reads, the clamp verdict, the `LedgerWrite::commit()` call, and the faucet row recorded inside the caller's transaction only after a successful commit. Redeem uses its all-or-nothing mode; member-facing adjustments use its partial-credit mode and track the faucet ledger whenever inflation is enabled (trusted adjustments bypass inflation). Callers own the transaction, user/code locks and post-commit event |
 | `Service/RequestCache.php` | **The one request-scoped memo**: balance rows, active event rows, the primary currency id, the charge price/unlock-stats state and the per-request `ContentCharge` instance. Writes call `invalidate()`; tests call `reset()` |
 | `Service/Ledger.php` | Ledger vocabulary: the one trigger-label map (`label()`, award-only `eventTriggers()`), trigger constants, and stored markers (`NOTE_BACKFILL`, `NOTE_REACTION_PREFIX`) shared by history, alerts, and the prune guard |
@@ -29,7 +29,8 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Service/ChargeAccess.php` | **The one charge-access verdict table**: `denied` → `author` → `staff` → `bypass` → `paid` → `locked`, pure so render and unlock share one answer |
 | `Service/ChargeRedactor.php` | **The one way charged text is removed** from a message, on XenForo's parser tree |
 | `XF/Str/Formatter.php`, `XF/Entity/Post.php`, `XF/Search/Data/Post.php`, `XF/Search/Data/Thread.php` | Class extensions that apply `ChargeRedactor` to snippets and quotes, the API `message`, and the search index |
-| `Entity/Currency.php`, `Entity/CreditEvent.php`, `Entity/Transaction.php` | Entity structures for the 3 tables |
+| `Entity/Currency.php` | **The one owner of the currency lifecycle rules**: the precision guard, exactly one primary which is active and visible, the deletion checks and the primary-switch follow-up, so every entity save and delete obeys them |
+| `Entity/CreditEvent.php`, `Entity/Transaction.php` | Entity structures |
 | `BbCode/Charge.php` | `[charge=X]` renderer: formats the charge quote as body, locked box or author stats |
 | `XF/BbCode/Renderer/Html.php` | Class extension that resets per-message `[charge]` state as each render starts (XenForo reuses renderers) |
 | `Pub/Controller/Credits.php` | `/credits` wallet, `/credits/member` profile tab, redeem/transfer save; legacy transfer/redeem GETs redirect. Maps `WalletView` values into history/action params |
@@ -317,6 +318,10 @@ change fires the `oc_credits_adjust` code event with
 
 ## Conventions for new work
 
+* Currency rules live on `Entity/Currency`: save and delete currencies through
+  the entity and do not repeat its checks in a caller. Only `Setup` writes
+  `xf_oc_currency` directly. A primary switch changes no balances, so it does
+  not rebuild and does not repair drift; the Tools rebuild does that.
 * Never write balances, the primary-currency mirror or insert ledger rows
   outside `Service/LedgerWrite.php` (callers reach it through
   `Transact::ledgerWrite()`); only one-time `Setup` migrations are exempt.
@@ -363,7 +368,7 @@ change fires the `oc_credits_adjust` code event with
   price/unlock-stats state and the one `ContentCharge` instance. Production
   writes call `invalidate()` from `LedgerWrite::commit()`/`purgeBalance()`/
   `rebuildBalances()`, the `Transact` adjust/redeem/rebuild post-commit paths,
-  `HistoryPrune::prune()`, and the admin currency switch, so a new write path
+  `HistoryPrune::prune()`, and a primary switch in `Entity/Currency`, so a new write path
   cannot serve a stale read. `Listener::visitorSetup()`
   calls `RequestCache::reset()` at the request boundary; tests call it between
   cases. There is no per-section clear method left to call. `ContentCharge` keeps

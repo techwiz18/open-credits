@@ -1,0 +1,1 @@
+Lowering the precision would round {count} member balance(s) that have more than {decimals} decimal place(s). Round them with an adjust first, or keep the current precision.

@@ -1,0 +1,1 @@
+There must always be exactly one primary currency. Flag another currency primary first.

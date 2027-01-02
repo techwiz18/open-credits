@@ -1,0 +1,1 @@
+The primary currency cannot be deleted. Make another currency primary first, or deactivate it instead.

@@ -1,0 +1,1 @@
+This currency still has balances, pruned snapshots, or premium-content purchases. Deactivate it instead of deleting.

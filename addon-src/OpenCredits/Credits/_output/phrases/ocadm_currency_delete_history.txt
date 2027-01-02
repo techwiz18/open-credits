@@ -1,0 +1,1 @@
+This currency has transaction history. Deactivate it instead of deleting.
