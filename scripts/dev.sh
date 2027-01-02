@@ -29,11 +29,48 @@ qa_integration() {
     --display-skipped --fail-on-skipped "$@"
 }
 
-# Skips count as failures, but PHPUnit prints them as "OK, but some tests were
-# skipped!", which reads like a pass; name the usual cause and the fix.
-integration_failed() {
-  echo "integration failed. Skips count as failures: the seeded fixtures are" >&2
-  echo "missing or stale. Run './scripts/dev.sh test seed' and retry." >&2
+# Runs the integration suite and exits 1 on failure. Skips count as failures,
+# but PHPUnit prints them as "OK, but some tests were skipped!", which reads
+# like a pass; the seed hint is only printed when something was skipped.
+integration() {
+  local log
+  log=$(mktemp)
+  if qa_integration "$@" | tee "$log"; then
+    rm -f "$log"
+    return 0
+  fi
+  if grep -qE 'Skipped: [0-9]' "$log"; then
+    echo "integration failed. Skips count as failures: the seeded fixtures are" >&2
+    echo "missing or stale. Run './scripts/dev.sh test seed' and retry." >&2
+  else
+    echo "integration failed; see the PHPUnit report above." >&2
+  fi
+  rm -f "$log"
+  exit 1
+}
+
+# Prints the add-on directory mounted by this project's running web container,
+# when that is not this checkout's. The stack serves one checkout at a time, and
+# exec-ing into another's would test that tree instead of this one.
+foreign_mount() {
+  local id source
+  id=$(docker compose ps -q web 2>/dev/null | head -n 1) || return 0
+  [ -n "$id" ] || return 0
+  source=$(docker inspect -f \
+    '{{range .Mounts}}{{if eq .Destination "/var/www/html/src/addons/OpenCredits"}}{{.Source}}{{end}}{{end}}' \
+    "$id" 2>/dev/null) || return 0
+  [ -n "$source" ] || return 0
+  [ "$source" = "$(pwd -P)/addon-src/OpenCredits" ] || printf '%s\n' "$source"
+}
+
+require_own_stack() {
+  local other
+  other=$(foreign_mount)
+  [ -z "$other" ] && return 0
+  echo "dev.sh: the running stack belongs to another checkout; it mounts" >&2
+  echo "  $other" >&2
+  echo "  Check its claim in that checkout's HANDOFF.md. Once it is released:" >&2
+  echo "  OC_TAKE_STACK=1 ./scripts/dev.sh up (docs/DEV.md#worktrees-and-the-dev-stack)" >&2
   exit 1
 }
 
@@ -75,6 +112,7 @@ sync_qatmp() {
 case "$cmd" in
   up)
     require_real_src
+    [ "${OC_TAKE_STACK:-}" = 1 ] || require_own_stack
     cp -n .env.example .env || true
     # Persist the settings that isolate this stack, so later shells and the
     # hooks address the same project and ports. printf/grep rather than sed:
@@ -177,6 +215,10 @@ PHP
     esac
     git config --unset opencredits.previousHooksPath || true
     ;;
+  owns-stack)
+    # Exit 0 unless the running stack mounts another checkout.
+    [ -z "$(foreign_mount)" ]
+    ;;
   test)
     shift                       # the "test" subcommand
     kind="${1:-unit}"
@@ -194,6 +236,7 @@ PHP
         ;;
     esac
     require_real_src
+    require_own_stack
     mkdir -p src
     # One copy is shared by every test command; serialize runs so a sync or a
     # first-run install cannot race another run's PHPUnit process.
@@ -208,7 +251,7 @@ PHP
         ./scripts/check.sh --docker unit "$@"
         ;;
       integration)
-        qa_integration "$@" || integration_failed
+        integration "$@"
         ;;
       stan)
         ./scripts/check.sh --docker stan "$@"
@@ -224,7 +267,7 @@ PHP
         # The content-dependent tests need their fixtures, and the run leaves
         # them consumed; seeding here keeps `test all` green twice in a row.
         seed_fixtures seed
-        qa_integration || integration_failed
+        integration
         ;;
       *)
         echo "usage: dev.sh test {$test_kinds}" >&2
@@ -240,6 +283,8 @@ PHP
 usage: dev.sh <command> [args]
 
   up / down / logs    start, stop, or follow the stack (logs: web by default)
+                      up and test refuse a running stack that mounts another
+                      checkout; OC_TAKE_STACK=1 up takes a released one over
   unpack              unzip ../xenforo_*.zip into src/ (first setup)
   enable-debug        add debug/development flags to src/src/config.php
   link-addon          show the mounted addon dir and rebuild the addon

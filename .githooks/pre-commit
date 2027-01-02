@@ -15,7 +15,11 @@ project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env 2>/dev/null | tail -n1 || tr
 # Compose defaults to the checkout directory when .env does not name a project.
 project="${COMPOSE_PROJECT_NAME:-${project:-$(basename "$PWD")}}"
 if docker compose ps web --format '{{.State}}' 2>/dev/null | grep -qx running; then
-    ./scripts/dev.sh test check
+    if ./scripts/dev.sh owns-stack; then
+        ./scripts/dev.sh test check
+    else
+        echo "pre-commit: the stack in compose project '$project' mounts another checkout; skipped php lint/unit/phpstan."
+    fi
 else
     echo "pre-commit: web container not running in compose project '$project'; skipped php lint/unit/phpstan."
     echo "pre-commit: a shared stack needs COMPOSE_PROJECT_NAME in .env (docs/DEV.md#worktrees-and-the-dev-stack)."

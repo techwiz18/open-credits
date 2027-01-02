@@ -139,3 +139,10 @@ subclass seam rather than replacing a service:
   call the action, then read `$reply->getParams()`.
 * Worked example: `qa/tests/Integration/DemurrageAdaptersTest.php` (#17).
 
+## 12. BB code renderers are reused between messages
+
+`\XF::app()->bbCode()->renderer($type)` returns a cached instance, so one
+renderer renders every post on a page. State keyed on the renderer (for example
+"already shown for this post") leaks into the next render. Reset it per render in
+a class extension of `XF\BbCode\Renderer\Html::setupRender()`, as
+`XF/BbCode/Renderer/Html.php` does for `[charge]`.
