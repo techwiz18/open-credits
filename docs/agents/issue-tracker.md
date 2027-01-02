@@ -53,6 +53,9 @@ GitHub shares one number space across issues and PRs, so a bare `#42` may be eit
 
 Create a GitHub issue.
 
+If a spec or ticket cites new glossary or ADR changes, commit and push them on
+that work's `dev/` branch, and name the branch in the ticket.
+
 ## When a skill says "fetch the relevant ticket"
 
 Read it as in **Read an issue** above.
