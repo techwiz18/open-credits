@@ -75,14 +75,14 @@
         "hash": "fb92b2c18862ce1716f5c46b980a76af"
     },
     "public/credits_index.html": {
-        "version_id": 938,
-        "version_string": "0.12.0-dev",
-        "hash": "dcdb42094e95e3fabd62e3935d487eea"
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "bfe4da45bfe4bb1571604a3115cde933"
     },
     "public/credits_member.html": {
-        "version_id": 938,
-        "version_string": "0.12.0-dev",
-        "hash": "eea9526e0d34a03e359fe4948e5d62ca"
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "1eb4496ce9bcf8e612871f4024430977"
     },
     "public/oc_charge_author_stats.html": {
         "version_id": 934,

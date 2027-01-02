@@ -17,6 +17,36 @@ use PHPUnit\Framework\TestCase;
  */
 class WalletViewTest extends TestCase
 {
+    #[DataProvider('sendVerdicts')]
+    public function testSendVerdict(
+        bool $displayOn,
+        bool $hasPermission,
+        bool $senderCanSend,
+        ?bool $targetCanReceive,
+        string $expected
+    ): void {
+        $this->assertSame(
+            $expected,
+            WalletView::sendVerdictFor($displayOn, $hasPermission, $senderCanSend, $targetCanReceive)
+        );
+    }
+
+    public static function sendVerdicts(): array
+    {
+        return [
+            'everything allowed' => [true, true, true, true, 'ok'],
+            'no target' => [true, true, true, null, 'ok'],
+            'option off' => [false, true, true, true, 'disabled'],
+            'option off beats everything' => [false, false, false, false, 'disabled'],
+            'no permission' => [true, false, true, true, 'no_permission'],
+            'no permission beats standing' => [true, false, false, false, 'no_permission'],
+            'sender blocked' => [true, true, false, true, 'sender_blocked'],
+            'sender beats target' => [true, true, false, false, 'sender_blocked'],
+            'sender blocked, no target' => [true, true, false, null, 'sender_blocked'],
+            'target blocked' => [true, true, true, false, 'target_blocked'],
+        ];
+    }
+
     #[DataProvider('amountSteps')]
     public function testAmountStep(int $decimals, string $expected): void
     {

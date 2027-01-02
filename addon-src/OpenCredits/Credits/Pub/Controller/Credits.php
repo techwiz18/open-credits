@@ -14,6 +14,9 @@ use XF\Pub\Controller\AbstractController;
 
 class Credits extends AbstractController
 {
+    /** @var WalletView|null */
+    protected $walletView;
+
     public function actionIndex(ParameterBag $params): AbstractReply
     {
         $visitor = \XF::visitor();
@@ -38,10 +41,6 @@ class Credits extends AbstractController
         $currency = $this->viewableCurrency();
         $currencyId = (int)$currency->currency_id;
 
-        // Standing, not just permission: the send form only renders when the
-        // transfer endpoint would accept it.
-        $canSend = $visitor->hasPermission('general', 'ocTransfer')
-            && AccountStanding::canSend((string)$visitor->user_state, !empty($visitor->is_banned));
         $page = $this->filter('page', 'uint');
         $requestedPerPage = (int)$this->filter('per_page', 'uint');
         $perPage = $view->perPage($requestedPerPage ?: null);
@@ -70,9 +69,8 @@ class Credits extends AbstractController
             'perPage' => $perPage,
             'perPageOptions' => WalletView::PER_PAGE_OPTIONS,
             'total' => $total,
-            'canSend' => $canSend,
+            'sendVerdict' => $view->sendVerdict($visitor),
             'showRedeem' => $flags['showRedeem'],
-            'showTransfer' => $flags['showTransfer'],
             'switchUrls' => $view->switchUrls($inProfileTab, (int)$visitor->user_id, $currencyId),
             'formHidden' => $view->formHidden($inProfileTab, (int)$visitor->user_id),
             'amountStep' => $view->step((int)$currency->decimals),
@@ -209,14 +207,7 @@ class Credits extends AbstractController
         // Per-member card: balances + a send form locked to this member.
         $view = $this->walletView();
         $currency = $this->viewableCurrency(0);
-        $flags = $view->showFlags(false);
-        $canSend = $visitor->hasPermission('general', 'ocTransfer')
-            && AccountStanding::canSend((string)$visitor->user_state, !empty($visitor->is_banned));
         $lockedTo = $isSelf ? '' : $user->username;
-        $targetReceivable = AccountStanding::canReceive(
-            (string)$user->user_state,
-            !empty($user->is_banned)
-        );
 
         return $this->view(
             'OpenCredits\Credits:Credits\Member',
@@ -226,18 +217,19 @@ class Credits extends AbstractController
                 'isSelf' => $isSelf,
                 'currency' => $currency,
                 'senderBalance' => $view->balanceFor((int)$visitor->user_id, (int)$currency->currency_id),
-                'canSend' => $canSend,
+                'sendVerdict' => $view->sendVerdict($visitor, $user),
                 'lockedTo' => $lockedTo,
-                'targetReceivable' => $targetReceivable,
-                'showTransfer' => $flags['showTransfer'],
                 'amountStep' => $view->step((int)$currency->decimals),
             ]
         );
     }
 
+    /**
+     * One view per request, so its viewable-currency memo is reused.
+     */
     protected function walletView(): WalletView
     {
-        return new WalletView($this->app);
+        return $this->walletView ??= new WalletView($this->app);
     }
 
     /**
@@ -279,9 +271,13 @@ class Credits extends AbstractController
         $ocInTab = (bool)$this->filter('oc_in_tab', 'bool');
 
         $visitor = \XF::visitor();
-        if (!$visitor->user_id || !$visitor->hasPermission('general', 'ocView')
-            || !$visitor->hasPermission('general', 'ocTransfer')
-        ) {
+        if (!$visitor->user_id || !$visitor->hasPermission('general', 'ocView')) {
+            return $this->noPermission();
+        }
+        // No target yet: permission is refused before any input is validated,
+        // standing is reported after it.
+        $view = $this->walletView();
+        if ($view->sendVerdict($visitor, null, false) === WalletView::SEND_NO_PERMISSION) {
             return $this->noPermission();
         }
 
@@ -303,11 +299,12 @@ class Credits extends AbstractController
         if ((int)$target->user_id === (int)$visitor->user_id) {
             return $this->error('You cannot transfer credits to yourself.');
         }
-        if (!AccountStanding::canReceive((string)$target->user_state, !empty($target->is_banned))) {
-            return $this->error('Credits cannot be transferred to that account.');
-        }
-        if (!AccountStanding::canSend((string)$visitor->user_state, !empty($visitor->is_banned))) {
+        $verdict = $view->sendVerdict($visitor, $target, false);
+        if ($verdict === WalletView::SEND_SENDER_BLOCKED) {
             return $this->error('Credits cannot be transferred from that account.');
+        }
+        if ($verdict === WalletView::SEND_TARGET_BLOCKED) {
+            return $this->error('Credits cannot be transferred to that account.');
         }
 
         /** @var \OpenCredits\Credits\Service\Transact $svc */
