@@ -132,7 +132,7 @@ class Charge
     }
 
     /**
-     * Forgets the unlock counts shown by this renderer's previous render.
+     * Forgets the unlock stats shown by this renderer's previous render.
      * Called by the XF\BbCode\Renderer\Html extension.
      */
     public static function startRender(Html $renderer): void

@@ -37,7 +37,7 @@ One intent to change balances: a currency, a trigger, and one or more legs, each
 _Avoid_: transaction, entry, delta
 
 **Request cache**:
-The one memo that survives for a request: balance rows, active event rows, the primary currency id, and the charge price, unlock-count and prior-purchase state. A committed write invalidates the whole memo, so no caller clears a section by hand.
+The one memo that survives for a request: balance rows, active event rows, the primary currency id, and the charge price, unlock-stats and prior-purchase state. A committed write invalidates the whole memo, so no caller clears a section by hand.
 _Avoid_: static cache, balance cache, render cache
 
 **Wallet view**:
