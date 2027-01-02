@@ -222,6 +222,33 @@ class Setup extends AbstractSetup
         $this->grantRegisteredDefaults();
     }
 
+    /**
+     * Reindex charged posts: their rows were built with the hidden text.
+     */
+    public function upgrade1000170Step1()
+    {
+        $rows = $this->db()->fetchAll(
+            "SELECT post_id, thread_id, position FROM xf_post WHERE message LIKE '%[charge%'"
+        );
+        $ids = ['post' => [], 'thread' => []];
+        foreach ($rows AS $row) {
+            // A first post is indexed as its thread.
+            if ((int)$row['position'] === 0) {
+                $ids['thread'][] = (int)$row['thread_id'];
+            } else {
+                $ids['post'][] = (int)$row['post_id'];
+            }
+        }
+        foreach ($ids AS $type => $contentIds) {
+            if ($contentIds) {
+                $this->app->jobManager()->enqueue('XF:SearchIndex', [
+                    'content_type' => $type,
+                    'content_ids' => $contentIds,
+                ]);
+            }
+        }
+    }
+
     protected function grantRegisteredDefaults(): void
     {
         // Prefer the stable group id; fall back to the (mutable) title.

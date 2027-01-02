@@ -1,5 +1,17 @@
 {
+    "XF-Entity-Post_OpenCredits-Credits-XF-Entity-Post.json": {
+        "hash": "de080dcff719226a5e0b8e2979e1e7dc"
+    },
     "XF-Pub-Controller-ThreadController_OpenCredits-Credits-XF-Pub-Controller-ThreadController.json": {
         "hash": "401b9df47d74667e55bf44915b59a234"
+    },
+    "XF-Search-Data-Post_OpenCredits-Credits-XF-Search-Data-Post.json": {
+        "hash": "136281da376f68029dd46cba64d21d94"
+    },
+    "XF-Search-Data-Thread_OpenCredits-Credits-XF-Search-Data-Thread.json": {
+        "hash": "07fda867e8d42e71b3ed67356afb2df7"
+    },
+    "XF-Str-Formatter_OpenCredits-Credits-XF-Str-Formatter.json": {
+        "hash": "c3e5a5f56715709f6a59286b7e13b94c"
     }
 }

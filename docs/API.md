@@ -136,8 +136,15 @@ ledger rows use the `charge` trigger). The BBCode renders a form that posts to
 confirmation, rejected, disabled).
 
 This is a **credits-gated display, not content protection**: the text remains
-in the post message, so it can still appear in raw post output, snippets,
-quotes, and the API. Treat it as a premium teaser, not DRM.
+in the post message. It is left out of quotes, plain-text snippets (including
+page descriptions), the search index and watch emails, and the API's `message`
+field drops it for a viewer who could not see it in the thread. Webhooks carry
+the raw message. A member who can see the text can still copy it. Treat it as a
+premium teaser, not DRM.
+
+Add-ons that read `$post->message` directly get the raw text; pass it through
+`OpenCredits\Credits\Service\ChargeRedactor::redact()` before showing it to
+anyone else.
 
 ```php
 $status = $credits->redeem(int $userId, string $code, ?array &$granted = null): string

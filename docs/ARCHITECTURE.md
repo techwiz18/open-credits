@@ -9,7 +9,7 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 
 | Path | Role |
 |---|---|
-| `addon.json` | Add-on meta. Current: 1.0.0 / 1000070. Requires XF 2.3.0+, PHP 8.2+ |
+| `addon.json` | Add-on meta. Current: 1.0.1 / 1000170. Requires XF 2.3.0+, PHP 8.2+ |
 | `Setup.php` | Install/upgrade/uninstall steps. Owns schema + seed data |
 | `Listener.php` | All code-event listener callbacks (no business logic); maps entity events into `EarningContext` raw facts and delegates daily login, never deciding award eligibility |
 | `Service/Transact.php` | Façade for every money path (earn, transfer, redeem, charge, prune, rebuild); supplies the `Earning`, `EarnAlert`, `LedgerWrite`, `InflationMint`, `DemurrageRunner`, `BackfillRunner` and `HistoryPrune` modules and keeps the public API integrators call |
@@ -27,6 +27,8 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Service/HistoryPrune.php` | **The one history-prune module**: `preview()` and `run()` over one `deletable()` predicate and one current-day cutoff; batches per-member snapshots; `Transact::pruneHistory()` and the admin Tools preview/save both go through it |
 | `Service/ContentCharge.php` | `[charge]` premium-content module: the one access verdict (built on `ChargeAccess`), parser-based post price (highest valid block), idempotent per-(content, member, currency) purchase (charge row plus one two-leg `LedgerWrite` movement), paid/unlock-count reads, orphan unlock-row purge, and the per-request prior-purchase memo |
 | `Service/ChargeAccess.php` | **The one charge-access verdict table**: `denied` → `author` → `staff` → `bypass` → `paid` → `locked`, pure so render and unlock share one answer |
+| `Service/ChargeRedactor.php` | **The one way charged text is removed** from a message, on XenForo's parser tree |
+| `XF/Str/Formatter.php`, `XF/Entity/Post.php`, `XF/Search/Data/Post.php`, `XF/Search/Data/Thread.php` | Class extensions that apply `ChargeRedactor` to snippets and quotes, the API `message`, and the search index |
 | `Entity/Currency.php`, `Entity/CreditEvent.php`, `Entity/Transaction.php` | Entity structures for the 3 tables |
 | `BbCode/Charge.php` | `[charge=X]` renderer: view gates, locked box, author stats |
 | `Pub/Controller/Credits.php` | `/credits` wallet, `/credits/member` profile tab, redeem/transfer save; legacy transfer/redeem GETs redirect. Maps `WalletView` values into history/action params |
@@ -281,8 +283,10 @@ change fires the `oc_credits_adjust` code event with
   locked even if the guest group is granted the bypass. Render shows the body,
   the locked box, the author stats line or nothing according to the verdict.
   This is a **credits-gated display, not content protection**: the body
-  remains in the post message and can appear in raw post output, snippets,
-  quotes, and the API. The unlock form posts to `/credits/unlock`, which loads
+  remains in the post message. Convention: anything that shows a message
+  outside the gated renderer removes charged text with `ChargeRedactor`, and
+  the email renderer always shows a notice because mail is rendered under the
+  sender, not the recipient. The unlock form posts to `/credits/unlock`, which loads
   the post, checks `canView()` and the visitor's account state
   (banned/email-confirm are refused), reads the same verdict (`denied` → 403,
   any allowed verdict → redirect), derives the price from the post's parsed
