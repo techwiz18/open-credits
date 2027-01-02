@@ -195,7 +195,8 @@ phrase-boundary markers follow in 1.x. See
 [the 1.0 ADR](docs/adr/0003-what-1-0-promises.md).
 
 **Out of scope** — content protection. `[charge]` is a display gate: the post
-body remains in the raw message, snippets, quotes, and API. Use a real
+body stays in the raw message, webhooks carry it, and a member who can see it
+can copy it. Use a real
 access-control add-on if the content must stay private.
 
 For what has already shipped, see [Releases](../../releases). Priorities are set

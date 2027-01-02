@@ -71,6 +71,18 @@
         "version_string": "0.10.1",
         "hash": "1cfa47e61ea5d47d9d78aefe2e7129b6"
     },
+    "oc_charge_email_notice.txt": {
+        "global_cache": false,
+        "version_id": 1000070,
+        "version_string": "1.0.0",
+        "hash": "9a1766d675f7ab96c191aeb61ee420ec"
+    },
+    "oc_charge_redacted.txt": {
+        "global_cache": false,
+        "version_id": 1000070,
+        "version_string": "1.0.0",
+        "hash": "1a0f99853dfd7b3e262ed0d338bb7331"
+    },
     "oc_code.txt": {
         "global_cache": false,
         "version_id": 927,

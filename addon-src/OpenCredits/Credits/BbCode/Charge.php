@@ -7,6 +7,7 @@ namespace OpenCredits\Credits\BbCode;
 use OpenCredits\Credits\Service\ChargeAccess;
 use OpenCredits\Credits\Service\ContentCharge;
 use OpenCredits\Credits\Service\RequestCache;
+use XF\BbCode\Renderer\EmailHtml;
 use XF\BbCode\Renderer\Html;
 
 /**
@@ -14,8 +15,8 @@ use XF\BbCode\Renderer\Html;
  * author, staff, and exempt members, and shows a locked box to everyone else.
  *
  * This is a credits-gated display ("premium content"), not content protection:
- * the text remains in the post message and can appear in raw post output,
- * snippets, quotes, and the API. Do not market it as a hard paywall.
+ * the text remains in the post message. Quotes, snippets, search and the API
+ * drop it through Service\ChargeRedactor, and emails never carry it.
  *
  * v1 scope: forum posts, primary currency, one purchase per (post, member).
  */
@@ -52,6 +53,12 @@ class Charge
             return (!$visitor->user_id || $visitor->hasPermission('general', 'ocView'))
                 ? self::renderChildren($children, $options, $renderer)
                 : '';
+        }
+
+        // Mail is rendered under whoever triggered it, not the recipient, so
+        // the viewer's access says nothing about who will read it.
+        if ($renderer instanceof EmailHtml) {
+            return self::emailNotice();
         }
 
         try {
@@ -139,6 +146,11 @@ class Charge
     protected static function renderChildren(array $children, array $options, Html $renderer): string
     {
         return $renderer->renderSubTree($children, $options);
+    }
+
+    protected static function emailNotice(): string
+    {
+        return '<div><i>' . \XF::escapeString(\XF::phrase('oc_charge_email_notice')->render('raw')) . '</i></div>';
     }
 
     protected static function unavailable(string $phrase): string
