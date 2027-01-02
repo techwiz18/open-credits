@@ -355,26 +355,28 @@ class MemberCreditsTest extends TestCase
         // The display option must not reach the POST.
         $options->ocShowTransfer = false;
 
-        $this->withStanding(['is_banned' => 1], ['is_banned' => 1], function () use ($options) {
-            $recipient = \XF::em()->find('XF:User', $this->otherId);
-            $request = new \XF\Http\Request(
-                \XF::app()->inputFilterer(),
-                ['to' => $recipient->username, 'amount' => 1, 'currency_id' => $this->currencyId],
-                [],
-                [],
-                ['REQUEST_METHOD' => 'POST']
-            );
-            $reply = \XF::app()->controller(Credits::class, $request)
-                ->actionTransferSave(new \XF\Mvc\ParameterBag([]));
+        try {
+            $this->withStanding(['is_banned' => 1], ['is_banned' => 1], function () {
+                $recipient = \XF::em()->find('XF:User', $this->otherId);
+                $request = new \XF\Http\Request(
+                    \XF::app()->inputFilterer(),
+                    ['to' => $recipient->username, 'amount' => 1, 'currency_id' => $this->currencyId],
+                    [],
+                    [],
+                    ['REQUEST_METHOD' => 'POST']
+                );
+                $reply = \XF::app()->controller(Credits::class, $request)
+                    ->actionTransferSave(new \XF\Mvc\ParameterBag([]));
 
-            $this->assertInstanceOf(\XF\Mvc\Reply\Error::class, $reply);
-            $this->assertSame(
-                'Credits cannot be transferred from that account.',
-                (string)$reply->getErrors()[0]
-            );
-        });
-
-        $options->ocShowTransfer = $originalTransfer;
+                $this->assertInstanceOf(\XF\Mvc\Reply\Error::class, $reply);
+                $this->assertSame(
+                    'Credits cannot be transferred from that account.',
+                    (string)$reply->getErrors()[0]
+                );
+            });
+        } finally {
+            $options->ocShowTransfer = $originalTransfer;
+        }
     }
 
     /**
