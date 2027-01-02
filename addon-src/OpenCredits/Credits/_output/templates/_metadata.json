@@ -35,9 +35,9 @@
         "hash": "01e5bb8cc11778be820b156d456e2579"
     },
     "admin/oc_tools_backfill.html": {
-        "version_id": 926,
-        "version_string": "0.10.0",
-        "hash": "af183ef7b883021db26a24d4b9c1f69d"
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "647c1daa6368d1cb8b7f9ecf00ec91ba"
     },
     "admin/oc_tools_demurrage.html": {
         "version_id": 942,
@@ -49,15 +49,20 @@
         "version_string": "0.10.0",
         "hash": "6d9949bce62da8894ca160014f1bb6e2"
     },
+    "admin/oc_tools_pending.html": {
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "b42f9903106ac793c4f170c1e27af90d"
+    },
     "admin/oc_tools_prune.html": {
-        "version_id": 930,
-        "version_string": "0.11.0-dev",
-        "hash": "cf0ddc5333056393d65083d7ce5e55a8"
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "1d8c3e4da9f0be30eea8e249c460e057"
     },
     "admin/oc_tools_rebuild.html": {
-        "version_id": 926,
-        "version_string": "0.10.0",
-        "hash": "38a31a8c6eb3c9814d4ed6ef8eb49cae"
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "beea33481d363bd52375490b098d51af"
     },
     "admin/widget_def_options_oc_top_holders.html": {
         "version_id": 934,

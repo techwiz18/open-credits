@@ -172,8 +172,8 @@ through the transaction service.
 
 * The postbit reads balances from one preloaded query instead of per-post.
 * Credit write endpoints go through XenForo's flood check.
-* History pruning batches and resumes by member instead of doing one long
-  request (rebuilds still run in one pass).
+* Admin history pruning, backfill and balance rebuild run in batches with a
+  progress page and can be resumed, instead of doing one long request.
 * A currency precision drop is refused while any balance would round.
 
 **Shipped: inflation control** ([#8](../../issues/8)) — the last core economy

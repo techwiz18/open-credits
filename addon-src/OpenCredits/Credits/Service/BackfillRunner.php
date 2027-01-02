@@ -4,12 +4,11 @@ namespace OpenCredits\Credits\Service;
 
 /**
  * Owns the historical-backfill lifecycle: the candidate query, the per-author
- * eligible tally, the resumable batch loop, the completion marker, and the
- * post-run rebuild. Preview and run share one candidate query and one
- * AwardScope tally, so the admin page promises exactly the members a run
- * pays. Callers pass the selected event ids, an optional member scope, a
- * force flag, and a batch budget; they read back a verdict plus progress and
- * never touch the state rows.
+ * eligible tally, the resumable batch loop and the completion marker. Preview
+ * and run share one candidate query and one AwardScope tally, so the admin
+ * page promises exactly the members a run pays. A run is start() once, then
+ * step() until done; callers carry the state between steps and never touch
+ * the marker rows.
  */
 class BackfillRunner
 {
@@ -19,18 +18,13 @@ class BackfillRunner
     /** @var LedgerWrite Authors of the lump-sum ledger rows. */
     protected $ledgerWrite;
 
-    /** @var callable(): int Rebuilds cached balances from the ledger. */
-    protected $rebuild;
-
     /**
      * @param mixed $db
-     * @param callable(): int $rebuild
      */
-    public function __construct($db, LedgerWrite $ledgerWrite, callable $rebuild)
+    public function __construct($db, LedgerWrite $ledgerWrite)
     {
         $this->db = $db;
         $this->ledgerWrite = $ledgerWrite;
-        $this->rebuild = $rebuild;
     }
 
     /**
@@ -80,104 +74,131 @@ class BackfillRunner
     }
 
     /**
-     * Runs the selected events, then rebuilds balances from the ledger.
-     * Site-wide runs process one user-id range per batch so a huge forum
-     * completes in small transactions. Each batch commits its rows and its
-     * resume marker atomically, so a timeout resumes exactly where the last
-     * committed batch stopped instead of double-paying.
+     * Opens a run: picks the events it will pay and resets their markers.
+     * Markers are reset here and nowhere else, so resuming a forced run
+     * cannot pay a member twice.
      *
-     * Verdicts: `done` (everything completed), `incomplete` (a batch failed;
-     * committed batches are kept), `rebuild_failed` (rows are written but
-     * cached balances are not), `no_events`, `no_eligible_events`, or
-     * `inactive_currencies`.
+     * Verdicts: `ok` (pass the state to step()), `no_events`,
+     * `no_eligible_events`, or `inactive_currencies`.
+     *
+     * The state holds `events` still to pay (with their terms as previewed),
+     * `scope_user_id`, the content `cutoff`, the `next` user-id boundary, and
+     * the `total`, `awarded` and `skipped` counts.
      *
      * @param int[] $eventIds
-     * @return array{verdict: string, awarded: int, skipped: int[]}
+     * @return array{verdict: string, state: array<string, mixed>}
      */
-    public function run(array $eventIds, int $scopeUserId, bool $force, int $batchSize = 5000): array
+    public function start(array $eventIds, int $scopeUserId, bool $force): array
     {
-        $result = ['verdict' => 'no_events', 'awarded' => 0, 'skipped' => []];
         if (!$eventIds) {
-            return $result;
+            return ['verdict' => 'no_events', 'state' => []];
         }
         $events = $this->events($eventIds);
         if (!$events) {
-            return array_merge($result, ['verdict' => 'no_eligible_events']);
+            return ['verdict' => 'no_eligible_events', 'state' => []];
         }
 
         // Events on inactive currencies are skipped, never paid.
         $eligible = [];
+        $skipped = [];
         foreach ($events as $event) {
             if ((int)$event['currency_active']) {
                 $eligible[] = $event;
             } else {
-                $result['skipped'][] = (int)$event['event_id'];
+                $skipped[] = (int)$event['event_id'];
             }
         }
         if (!$eligible) {
-            return array_merge($result, ['verdict' => 'inactive_currencies']);
+            return ['verdict' => 'inactive_currencies', 'state' => []];
         }
 
+        $queue = [];
+        foreach ($eligible as $event) {
+            $eventId = (int)$event['event_id'];
+            if (!$force && $scopeUserId > 0 && $this->eventRan($eventId, 0)) {
+                // A completed site-wide run already paid this member.
+                $skipped[] = $eventId;
+                continue;
+            }
+            $state = $this->findState($eventId, $scopeUserId);
+            if (!$force && !empty($state['completed_date'])) {
+                $skipped[] = $eventId;
+                continue;
+            }
+            if ($force || !$state) {
+                $state = $this->resetState($eventId, $scopeUserId);
+            }
+            $event['backfill_id'] = (int)$state['backfill_id'];
+            $queue[] = $event;
+        }
+
+        return ['verdict' => 'ok', 'state' => [
+            'events' => $queue,
+            'scope_user_id' => $scopeUserId,
+            'cutoff' => \XF::$time,
+            'next' => 0,
+            'total' => count($queue),
+            'awarded' => 0,
+            'skipped' => $skipped,
+        ]];
+    }
+
+    /**
+     * Pays batches until every event is done or time runs out, always at least
+     * one. Site-wide runs pay one user-id range per batch so a huge forum
+     * completes in small transactions; each batch commits its rows and its
+     * resume marker atomically. A batch that fails after others committed asks
+     * to be resumed so their counts are kept; one that fails first thing
+     * throws. Ledger writes keep balances current, so nothing is rebuilt.
+     *
+     * @param array<string, mixed> $state From start() or the previous step.
+     * @return array{done: bool, state: array<string, mixed>}
+     */
+    public function step(array $state, float $maxRunTime, int $batchSize = 5000): array
+    {
         $batchSize = max(1, min(5000, $batchSize));
-        $verdict = 'done';
-        try {
-            foreach ($eligible as $event) {
-                $eventId = (int)$event['event_id'];
-                if (!$force && $scopeUserId > 0 && $this->eventRan($eventId, 0)) {
-                    // A completed site-wide run already paid this member.
-                    $result['skipped'][] = $eventId;
-                    continue;
-                }
-                $state = $this->findState($eventId, $scopeUserId);
-                if (!$force && !empty($state['completed_date'])) {
-                    $result['skipped'][] = $eventId;
-                    continue;
-                }
-                if ($force || !$state) {
-                    $state = $this->resetState($eventId, $scopeUserId);
-                }
-
-                $backfillId = (int)$state['backfill_id'];
-                if ($scopeUserId > 0) {
-                    $batch = $this->runBatch($event, $scopeUserId, 0, 0, $backfillId);
-                    $result['awarded'] += $batch['rows'];
-                } else {
-                    // Resume from the last completed batch boundary.
-                    $next = (int)($state['last_user_id'] ?? 0);
-                    do {
-                        $batch = $this->runBatch($event, 0, $next, $batchSize, $backfillId);
-                        $result['awarded'] += $batch['rows'];
-                        if ($batch['next'] === null) {
-                            break;
-                        }
-                        $next = $batch['next'];
-                    } while (true);
-                }
-
-                $this->db->update(
-                    'xf_oc_backfill',
-                    ['completed_date' => \XF::$time, 'last_user_id' => 0],
-                    'backfill_id = ?',
-                    [$backfillId]
+        $started = microtime(true);
+        $progressed = false;
+        while ($state['events']) {
+            if ($progressed && microtime(true) - $started >= $maxRunTime) {
+                return ['done' => false, 'state' => $state];
+            }
+            $event = $state['events'][0];
+            try {
+                $batch = $this->runBatch(
+                    $event,
+                    (int)$state['scope_user_id'],
+                    (int)$state['next'],
+                    $batchSize,
+                    (int)$event['backfill_id'],
+                    (int)$state['cutoff']
                 );
+                if ($batch['next'] === null) {
+                    $this->db->update(
+                        'xf_oc_backfill',
+                        ['completed_date' => \XF::$time, 'last_user_id' => 0],
+                        'backfill_id = ?',
+                        [(int)$event['backfill_id']]
+                    );
+                }
+            } catch (\Throwable $e) {
+                if (!$progressed) {
+                    throw $e;
+                }
+                \XF::logException($e, false, 'OpenCredits backfill paused: ');
+                return ['done' => false, 'state' => $state];
             }
-        } catch (\Throwable $e) {
-            \XF::logException($e, false, 'OpenCredits backfill failed: ');
-            $verdict = 'incomplete';
+            $state['awarded'] += $batch['rows'];
+            if ($batch['next'] === null) {
+                array_shift($state['events']);
+                $state['next'] = 0;
+            } else {
+                $state['next'] = $batch['next'];
+            }
+            $progressed = true;
         }
 
-        // Always rebuild whatever committed so cached balances match the ledger.
-        try {
-            ($this->rebuild)();
-        } catch (\Throwable $e) {
-            \XF::logException($e, false, 'OpenCredits backfill rebuild failed: ');
-            if ($verdict === 'done') {
-                $verdict = 'rebuild_failed';
-            }
-        }
-
-        $result['verdict'] = $verdict;
-        return $result;
+        return ['done' => true, 'state' => $state];
     }
 
     /**
@@ -194,7 +215,8 @@ class BackfillRunner
         int $onlyUserId = 0,
         int $startAfterUserId = 0,
         int $batchSize = 0,
-        int $backfillId = 0
+        int $backfillId = 0,
+        int $cutoff = 0
     ): array {
         $db = $this->db;
         $now = \XF::$time;
@@ -245,7 +267,7 @@ class BackfillRunner
             // AwardScope::eligible(), so the backfill pays exactly what the live
             // path would have paid. Ledger shape is unchanged (one lump sum per
             // author), as are batch boundaries and resume markers.
-            $counts = $this->eligibleCounts($event, $onlyUserId, $startAfterUserId, $endUserId);
+            $counts = $this->eligibleCounts($event, $onlyUserId, $startAfterUserId, $endUserId, $cutoff);
             $next = ($batchSize > 0 && $onlyUserId <= 0 && $endUserId < $maxUserId) ? $endUserId : null;
 
             foreach ($counts as $userId => $count) {
@@ -311,9 +333,10 @@ class BackfillRunner
         array $event,
         int $onlyUserId = 0,
         int $startAfterUserId = 0,
-        int $endUserId = 0
+        int $endUserId = 0,
+        int $cutoff = 0
     ): array {
-        [$sql, $params] = $this->candidateQuery($event, $onlyUserId, $startAfterUserId, $endUserId);
+        [$sql, $params] = $this->candidateQuery($event, $onlyUserId, $startAfterUserId, $endUserId, $cutoff);
         return AwardScope::countEligible(
             ['forum_ids' => $event['forum_ids'], 'usergroup_ids' => $event['usergroup_ids']],
             $event['trigger'] === Ledger::TRIGGER_POST,
@@ -336,7 +359,8 @@ class BackfillRunner
         array $event,
         int $onlyUserId = 0,
         int $startAfterUserId = 0,
-        int $endUserId = 0
+        int $endUserId = 0,
+        int $cutoff = 0
     ): array {
         $isPost = $event['trigger'] === Ledger::TRIGGER_POST;
         if ($isPost) {
@@ -369,6 +393,12 @@ class BackfillRunner
             $where .= " AND {$author}.user_id NOT IN ("
                 . 'SELECT user_id FROM xf_oc_transaction WHERE event_id = ? AND content_id <> 0)';
             $params[] = (int)$event['event_id'];
+        }
+
+        // Content posted after the run started was paid by the live path.
+        if ($cutoff > 0) {
+            $where .= " AND {$author}.post_date < ?";
+            $params[] = $cutoff;
         }
 
         $select .= ' u.user_state AS user_state, u.is_banned AS is_banned,'

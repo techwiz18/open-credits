@@ -703,13 +703,7 @@ class Transact extends AbstractService
      */
     public function backfillRunner(): BackfillRunner
     {
-        return new BackfillRunner(
-            $this->db(),
-            $this->ledgerWrite(),
-            function (): int {
-                return $this->rebuildAllBalancesFully();
-            }
-        );
+        return new BackfillRunner($this->db(), $this->ledgerWrite());
     }
 
     /**
@@ -952,5 +946,38 @@ class Transact extends AbstractService
             $next = $result['next'];
         } while ($next !== null);
         return $rows;
+    }
+
+    /**
+     * Rebuild ranges until finished or out of time, always at least one. A
+     * range that fails after others committed asks to be resumed so their row
+     * count is kept; one that fails first thing throws.
+     *
+     * @param array{next: int, rows: int} $state Start with both at 0.
+     * @return array{done: bool, state: array{next: int, rows: int}}
+     */
+    public function rebuildStep(array $state, float $maxRunTime, int $batchSize = 5000): array
+    {
+        $started = microtime(true);
+        $progressed = false;
+        do {
+            try {
+                $result = $this->rebuildAllBalances($state['next'], $batchSize);
+            } catch (\Throwable $e) {
+                if (!$progressed) {
+                    throw $e;
+                }
+                \XF::logException($e, false, 'OpenCredits rebuild paused: ');
+                return ['done' => false, 'state' => $state];
+            }
+            $state['rows'] += $result['rows'];
+            if ($result['next'] === null) {
+                return ['done' => true, 'state' => $state];
+            }
+            $state['next'] = $result['next'];
+            $progressed = true;
+        } while (microtime(true) - $started < $maxRunTime);
+
+        return ['done' => false, 'state' => $state];
     }
 }
