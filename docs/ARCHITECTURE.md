@@ -295,8 +295,8 @@ change fires the `oc_credits_adjust` code event with
   the email renderer always shows a notice because mail is rendered under the
   sender, not the recipient.
 * The price is the **highest** valid `[charge]` block in the saved message,
-  since one purchase unlocks the post; blocks inside a post quote do not
-  count. A message with no valid saved price shows the block's own price with
+  since one purchase unlocks the post; blocks inside a post quote (a
+  `[quote]` naming a `post:`) do not count. A message with no valid saved price shows the block's own price with
   no Unlock button. The unlock form posts to `/credits/unlock`, which checks
   `canView()` and calls `ContentCharge::unlock()`: it acts on a fresh quote,
   refuses a submitted `price` that no longer matches (no `price`, as from an
@@ -364,7 +364,8 @@ change fires the `oc_credits_adjust` code event with
   cannot serve a stale read. `Listener::visitorSetup()`
   calls `RequestCache::reset()` at the request boundary; tests call it between
   cases. There is no per-section clear method left to call. `ContentCharge` keeps
-  its prior-purchase memo as an instance property inside the cache, and a
+  its prior-purchase, currency and author-standing memos as instance properties
+  inside the cache, and a
   purchase writes through `LedgerWrite::commit()`, which invalidates the cache
   so the next access check is DB-fresh.
   The charge quote reads the post price and unlock count through the same

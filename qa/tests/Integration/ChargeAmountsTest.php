@@ -45,9 +45,10 @@ class ChargeAmountsTest extends TestCase
         $this->assertSame([], Charge::amountsInMessage('[plain][charge=10]x[/charge][/plain]'));
     }
 
-    public function testIgnoresQuotedBlocks(): void
+    public function testIgnoresBlocksInAPostQuote(): void
     {
-        $this->assertSame([], Charge::amountsInMessage('[quote][charge=10]x[/charge][/quote]'));
+        // A plain quote is the author's own formatting, so its price counts.
+        $this->assertSame(['10'], Charge::amountsInMessage('[quote][charge=10]x[/charge][/quote]'));
         $this->assertSame(
             ['5'],
             Charge::amountsInMessage('[QUOTE="a, post: 1"][charge=50]x[/charge][/QUOTE] [charge=5]y[/charge]')

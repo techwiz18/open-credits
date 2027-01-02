@@ -334,7 +334,11 @@ class ContentCharge
         });
     }
 
-    /** @return string[] */
+    /**
+     * Seam over the static parser call, so unit tests need no XenForo.
+     *
+     * @return string[]
+     */
     protected function amountsIn(string $message): array
     {
         return self::amountsInMessage($message);
@@ -493,7 +497,8 @@ class ContentCharge
         // A denied visitor never sees the block and resolve() ignores paid
         // state for them, so skip the lookup that cannot change the verdict
         // (and would otherwise throw before the denial).
-        $maySeeBlock = $canView || $isAuthor || $isStaff || $isBypass;
+        $maySeeBlock = ChargeAccess::resolve($canView, $authorId > 0, $isAuthor, $isStaff, $isBypass, false)
+            !== ChargeAccess::DENIED;
         $hasPaid = $maySeeBlock && $userId > 0 && $this->memoHasPaid(
             $userId,
             (string)$content->getEntityContentType(),
@@ -588,8 +593,12 @@ class ContentCharge
                 $out[] = (string)($node['option'] ?? '');
                 continue;
             }
-            // A quoted block is someone else's price.
-            if ($tag === 'plain' || $tag === 'quote') {
+            if ($tag === 'plain') {
+                continue;
+            }
+            // A post quote ([QUOTE="name, post: 1, ..."]) carries someone
+            // else's price.
+            if ($tag === 'quote' && preg_match('/\bpost:\s*\d+/', (string)($node['option'] ?? ''))) {
                 continue;
             }
             if ($tag === 'code' && strtolower((string)($node['option'] ?? '')) !== 'rich') {
