@@ -54,29 +54,15 @@ final class WalletHistory
      */
     protected function entries($transactions): array
     {
-        $userIds = [];
-        $threadIds = [];
-        $postIds = [];
-        foreach ($transactions as $txn) {
-            if (Ledger::isBackfillNote((string)($txn->note ?? ''))) {
-                // Backfill rows aggregate many items; content_id is 0 (or the
-                // member id for a per-member run), so never treat it as a link.
-                continue;
-            }
-            if ($txn->trigger === Ledger::TRIGGER_TRANSFER) {
-                $userIds[] = (int)$txn->content_id;
-            } elseif ($txn->trigger === Ledger::TRIGGER_THREAD
-                || ($txn->trigger === Ledger::TRIGGER_REACTION && $txn->content_type === 'thread')
-            ) {
-                $threadIds[] = (int)$txn->content_id;
-            } elseif ($txn->trigger === Ledger::TRIGGER_POST
-                || ($txn->trigger === Ledger::TRIGGER_REACTION && $txn->content_type === 'post')
-            ) {
-                $postIds[] = (int)$txn->content_id;
-            } elseif ($txn->trigger === Ledger::TRIGGER_CHARGE && $txn->content_type === 'post') {
-                $postIds[] = (int)$txn->content_id;
+        $references = [];
+        $ids = ['user' => [], 'thread' => [], 'post' => []];
+        foreach ($transactions as $key => $txn) {
+            [$kind, $id] = $references[$key] = $this->reference($txn);
+            if ($kind !== null) {
+                $ids[$kind][] = $id;
             }
         }
+        ['user' => $userIds, 'thread' => $threadIds, 'post' => $postIds] = $ids;
 
         $users = $userIds
             ? $this->app->finder('XF:User')->where('user_id', $userIds)->fetch()->toArray()
@@ -97,7 +83,8 @@ final class WalletHistory
 
         $entries = [];
         $profileError = null;
-        foreach ($transactions as $txn) {
+        foreach ($transactions as $key => $txn) {
+            [$kind, $id] = $references[$key];
             $amount = (float)$txn->amount;
             $entry = [
                 'label' => Ledger::label((string)$txn->trigger),
@@ -111,44 +98,63 @@ final class WalletHistory
                 $entry['label'] = Ledger::NOTE_BACKFILL;
             } elseif ($txn->trigger === Ledger::TRIGGER_TRANSFER) {
                 $entry['label'] = $amount < 0 ? 'Transfer sent' : 'Transfer received';
-                $otherId = (int)$txn->content_id;
-                if (isset($users[$otherId]) && $users[$otherId]->canViewBasicProfile($profileError)) {
-                    $entry['detailUser'] = $users[$otherId];
+            } elseif ($txn->trigger === Ledger::TRIGGER_CHARGE) {
+                $entry['label'] = $amount < 0 ? 'Premium content unlocked' : 'Premium content sold';
+            }
+
+            if ($kind === 'user') {
+                if (isset($users[$id]) && $users[$id]->canViewBasicProfile($profileError)) {
+                    $entry['detailUser'] = $users[$id];
                 }
-            } elseif ($txn->trigger === Ledger::TRIGGER_THREAD
-                || ($txn->trigger === Ledger::TRIGGER_REACTION && $txn->content_type === 'thread')
-            ) {
-                $threadId = (int)$txn->content_id;
-                if (isset($threads[$threadId]) && $threads[$threadId]->canView()) {
-                    $entry['detailThread'] = $threads[$threadId];
+            } elseif ($kind === 'thread') {
+                if (isset($threads[$id]) && $threads[$id]->canView()) {
+                    $entry['detailThread'] = $threads[$id];
                     if ($txn->trigger === Ledger::TRIGGER_REACTION) {
                         $entry['detail'] = 'on';
                     }
                 }
-            } elseif ($txn->trigger === Ledger::TRIGGER_POST
-                || ($txn->trigger === Ledger::TRIGGER_REACTION && $txn->content_type === 'post')
-            ) {
-                $postId = (int)$txn->content_id;
-                if (isset($posts[$postId]) && $posts[$postId]->canView()) {
-                    $threadId = (int)$posts[$postId]->thread_id;
+            } elseif ($kind === 'post') {
+                if (isset($posts[$id]) && $posts[$id]->canView()) {
+                    $threadId = (int)$posts[$id]->thread_id;
                     if (isset($postThreads[$threadId]) && $postThreads[$threadId]->canView()) {
                         $entry['detailThread'] = $postThreads[$threadId];
-                        $entry['detail'] = $txn->trigger === Ledger::TRIGGER_REACTION ? 'on your reply in' : 'in reply to';
-                    }
-                }
-            } elseif ($txn->trigger === Ledger::TRIGGER_CHARGE) {
-                $entry['label'] = $amount < 0 ? 'Premium content unlocked' : 'Premium content sold';
-                $postId = (int)$txn->content_id;
-                if (isset($posts[$postId]) && $posts[$postId]->canView()) {
-                    $threadId = (int)$posts[$postId]->thread_id;
-                    if (isset($postThreads[$threadId]) && $postThreads[$threadId]->canView()) {
-                        $entry['detailThread'] = $postThreads[$threadId];
-                        $entry['detail'] = 'in';
+                        $entry['detail'] = match ($txn->trigger) {
+                            Ledger::TRIGGER_REACTION => 'on your reply in',
+                            Ledger::TRIGGER_CHARGE => 'in',
+                            default => 'in reply to',
+                        };
                     }
                 }
             }
             $entries[] = $entry;
         }
         return $entries;
+    }
+
+    /**
+     * What a ledger row points at, for both the bulk load and the projection.
+     *
+     * @param mixed $txn
+     *
+     * @return array{0: 'user'|'thread'|'post'|null, 1: int} kind (null = no link) and id
+     */
+    private function reference($txn): array
+    {
+        // Backfill rows aggregate many items; content_id is 0 (or the member
+        // id for a per-member run), so it is never a link.
+        if (Ledger::isBackfillNote((string)($txn->note ?? ''))) {
+            return [null, 0];
+        }
+        $kind = match ($txn->trigger) {
+            Ledger::TRIGGER_TRANSFER => 'user',
+            Ledger::TRIGGER_THREAD => 'thread',
+            Ledger::TRIGGER_POST => 'post',
+            Ledger::TRIGGER_REACTION => in_array($txn->content_type, ['thread', 'post'], true)
+                ? $txn->content_type
+                : null,
+            Ledger::TRIGGER_CHARGE => $txn->content_type === 'post' ? 'post' : null,
+            default => null,
+        };
+        return [$kind, (int)$txn->content_id];
     }
 }

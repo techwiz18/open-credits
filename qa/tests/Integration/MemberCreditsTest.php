@@ -7,7 +7,6 @@ namespace OpenCredits\Credits\Tests\Integration;
 use OpenCredits\Credits\Pub\Controller\Credits;
 use OpenCredits\Credits\Service\WalletView;
 use PHPUnit\Framework\Attributes\DataProvider;
-use PHPUnit\Framework\TestCase;
 
 /**
  * The two credits surfaces: the wallet page (/credits) owns the balance,
@@ -16,7 +15,7 @@ use PHPUnit\Framework\TestCase;
  *
  * Runs against the licensed dev forum and cleans its own seeded rows.
  */
-class MemberCreditsTest extends TestCase
+class MemberCreditsTest extends IntegrationTestCase
 {
     protected const SEED_TRIGGER = 'octest_wallet';
 
@@ -29,6 +28,7 @@ class MemberCreditsTest extends TestCase
 
     protected function setUp(): void
     {
+        parent::setUp();
         if (!class_exists('XF', false) || !\XF::app()) {
             $this->markTestSkipped('Set OC_XF_ROOT to a licensed XenForo install to run integration tests.');
         }
@@ -55,6 +55,7 @@ class MemberCreditsTest extends TestCase
     {
         $this->cleanup();
         \XF::setVisitor(null);
+        parent::tearDown();
     }
 
     public function testWalletPaginatesAtTenByDefault(): void
@@ -380,7 +381,7 @@ class MemberCreditsTest extends TestCase
     }
 
     /**
-     * @return array<string, array{array, array, bool, bool, bool}>
+     * @return array<string, array{array, array, bool, bool, bool, 5?: bool}>
      */
     public static function surfaceVerdicts(): array
     {
@@ -389,7 +390,8 @@ class MemberCreditsTest extends TestCase
         $ok = ['is_banned' => 0];
         $blocked = ['is_banned' => 1];
 
-        // sender, target, display option, member tab form, cannot-receive notice
+        // sender, target, display option, member tab form, cannot-receive notice,
+        // sender holds ocTransfer (default true)
         return [
             'ok' => [$ok, $ok, true, true, false],
             'target blocked' => [$ok, $blocked, true, false, true],
@@ -397,6 +399,8 @@ class MemberCreditsTest extends TestCase
             'both blocked' => [$blocked, $blocked, true, false, false],
             'display off' => [$ok, $ok, false, false, false],
             'display off, target blocked' => [$ok, $blocked, false, false, false],
+            'no permission' => [$ok, $ok, true, false, false, false],
+            'no permission, target blocked' => [$ok, $blocked, true, false, false, false],
         ];
     }
 
@@ -406,7 +410,8 @@ class MemberCreditsTest extends TestCase
         array $target,
         bool $display,
         bool $tabForm,
-        bool $notice
+        bool $notice,
+        bool $permitted = true
     ): void {
         $options = \XF::app()->options();
         $originalTransfer = $options->ocShowTransfer;
@@ -415,20 +420,29 @@ class MemberCreditsTest extends TestCase
         $options->ocShowProfileTab = true;
 
         try {
-            $this->withStanding($sender, $target, function () use ($sender, $display, $tabForm, $notice) {
-                $tab = $this->renderTrackedTemplate('credits_member', $this->callMember($this->otherId)->getParams());
-                $this->assertSame($tabForm, str_contains($tab, 'transfer-save'));
-                $this->assertSame(
-                    $notice,
-                    str_contains($tab, (string)\XF::phrase('oc_cannot_receive'))
-                );
+            $this->withPermission($this->memberId, 'ocTransfer', $permitted, function () use (
+                $sender,
+                $target,
+                $display,
+                $tabForm,
+                $notice,
+                $permitted
+            ): void {
+                $this->withStanding($sender, $target, function () use ($sender, $display, $tabForm, $notice, $permitted) {
+                    $tab = $this->renderTrackedTemplate('credits_member', $this->callMember($this->otherId)->getParams());
+                    $this->assertSame($tabForm, str_contains($tab, 'transfer-save'));
+                    $this->assertSame(
+                        $notice,
+                        str_contains($tab, (string)\XF::phrase('oc_cannot_receive'))
+                    );
 
-                // The wallet page has no target: only the sender side counts.
-                $wallet = $this->renderTrackedTemplate('credits_index', $this->callIndex(1)->getParams());
-                $this->assertSame(
-                    $display && !$sender['is_banned'],
-                    str_contains($wallet, 'transfer-save')
-                );
+                    // The wallet page has no target: only the sender side counts.
+                    $wallet = $this->renderTrackedTemplate('credits_index', $this->callIndex(1)->getParams());
+                    $this->assertSame(
+                        $display && $permitted && !$sender['is_banned'],
+                        str_contains($wallet, 'transfer-save')
+                    );
+                });
             });
         } finally {
             $options->ocShowTransfer = $originalTransfer;

@@ -485,27 +485,6 @@ class ChargeRenderTest extends IntegrationTestCase
     }
 
     /**
-     * Override one global permission for a member (or the guest when $userId
-     * is null), then restore the shared permission combination so random
-     * order stays clean.
-     */
-    protected function withPermission(?int $userId, string $permission, bool $value, callable $run)
-    {
-        $user = $userId ? \XF::em()->find('XF:User', $userId) : \XF::visitor();
-        $combinationId = (int)$user->permission_combination_id;
-        $cache = \XF::permissionCache();
-        $original = $cache->getGlobalPerms($combinationId) ?: [];
-        $modified = $original;
-        $modified['general'][$permission] = $value;
-        $cache->setGlobalPerms($combinationId, $modified);
-        try {
-            return $run();
-        } finally {
-            $cache->setGlobalPerms($combinationId, $original);
-        }
-    }
-
-    /**
      * Runs the unlock POST as $userId and returns the reply.
      */
     protected function unlockReply(int $userId): \XF\Mvc\Reply\AbstractReply

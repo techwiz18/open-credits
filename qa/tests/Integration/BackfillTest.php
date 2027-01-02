@@ -193,7 +193,9 @@ class BackfillTest extends TestCase
         try {
             $completed = false;
             try {
-                $this->batchRunner()->batch($event, 0, 0, 5000, $backfillId);
+                // Batch size 0: one range over every user id. The dev forum's
+                // ids outgrow any fixed range as throwaway members come and go.
+                $this->batchRunner()->batch($event, 0, 0, 0, $backfillId);
                 $completed = true;
             } catch (\RuntimeException $e) {
                 $this->assertStringContainsString("'currency_inactive'", $e->getMessage());
@@ -254,11 +256,11 @@ class BackfillTest extends TestCase
             );
 
             $runner = $this->batchRunner();
-            $batch = $runner->batch($event, 0, 0, 5000, $backfillId);
+            $batch = $runner->batch($event, 0, 0, 0, $backfillId);
             $this->assertSame(0, $batch['rows'], 'A stale boundary must not repay the advanced range.');
 
             // The other resume then completes: a second stale call is skipped.
-            $again = $runner->batch($event, 0, 0, 5000, $backfillId);
+            $again = $runner->batch($event, 0, 0, 0, $backfillId);
             $this->assertSame(0, $again['rows'], 'A completed event is never paid again.');
 
             $paid = (int)$this->db->fetchOne(

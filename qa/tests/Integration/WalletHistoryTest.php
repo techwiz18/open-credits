@@ -24,9 +24,6 @@ class WalletHistoryTest extends IntegrationTestCase
     protected int $ownerId = 0;
     protected int $otherId = 0;
 
-    /** @var int[] */
-    protected array $threadIds = [];
-
     protected function setUp(): void
     {
         parent::setUp();
@@ -50,13 +47,7 @@ class WalletHistoryTest extends IntegrationTestCase
         if ($this->db) {
             \XF::setVisitor(null);
             \XF::em()->clearEntityCache();
-            foreach ($this->threadIds AS $threadId) {
-                $thread = \XF::em()->find('XF:Thread', $threadId);
-                if ($thread) {
-                    \XF::app()->service(\XF\Service\Thread\DeleterService::class, $thread)->delete('hard');
-                }
-            }
-            $this->threadIds = [];
+            $this->deleteTestThreads();
             $this->removeThrowawayUserByName(self::OWNER);
             $this->removeThrowawayUserByName(self::OTHER);
         }
@@ -128,6 +119,17 @@ class WalletHistoryTest extends IntegrationTestCase
         $this->seedRow(['trigger' => 'transfer', 'amount' => -2, 'content_id' => 999999999]);
 
         $entry = $this->history()['entries'][0];
+
+        $this->assertSame('Transfer sent', $entry['label']);
+        $this->assertNull($entry['detailUser']);
+    }
+
+    public function testACounterpartyTheViewerMayNotSeeStaysUnlinked(): void
+    {
+        $this->seedRow(['trigger' => 'transfer', 'amount' => -2, 'content_id' => $this->otherId]);
+
+        $entry = (new WalletHistory($this->appHidingProfiles($this->otherId)))
+            ->page(\XF::em()->find('XF:User', $this->ownerId), self::CURRENCY, 1, 50)['entries'][0];
 
         $this->assertSame('Transfer sent', $entry['label']);
         $this->assertNull($entry['detailUser']);
@@ -245,27 +247,12 @@ class WalletHistoryTest extends IntegrationTestCase
      */
     protected function createThreadWithReply(): array
     {
-        $other = \XF::em()->find('XF:User', $this->otherId);
-        \XF::setVisitor($other);
         $forum = \XF::finder('XF:Forum')->order('node_id')->fetchOne();
         if (!$forum) {
             $this->markTestSkipped('No forum node available.');
         }
-
-        $creator = \XF::app()->service(\XF\Service\Thread\CreatorService::class, $forum);
-        $creator->setPerformValidations(false);
-        $creator->setContent('OC history test thread', 'OC history test body.');
-        $creator->setDiscussionState('visible');
-        $this->assertTrue($creator->validate($errors), json_encode($errors));
-        $thread = $creator->save();
-        $this->threadIds[] = (int)$thread->thread_id;
-
-        $replier = \XF::app()->service(\XF\Service\Thread\ReplierService::class, $thread);
-        $replier->setPerformValidations(false);
-        $replier->setMessage('OC history test reply.');
-        $replier->getPost()->message_state = 'visible';
-        $this->assertTrue($replier->validate($errors), json_encode($errors));
-        $post = $replier->save();
+        $thread = $this->createThreadAs($this->otherId, $forum, 'OC history test thread');
+        $post = $this->createReplyAs($this->otherId, $thread);
 
         return [(int)$thread->thread_id, (int)$post->post_id];
     }
@@ -279,6 +266,53 @@ class WalletHistoryTest extends IntegrationTestCase
         \XF::setVisitor($owner);
 
         return (new WalletHistory(\XF::app()))->page($owner, self::CURRENCY, $page, $perPage);
+    }
+
+    /**
+     * The real app, except that the user finder returns a member whose profile
+     * the viewer may not see. Stock XenForo 2.3.10 never refuses a basic
+     * profile, so only a double can reach the check add-ons override.
+     */
+    protected function appHidingProfiles(int $hiddenId): object
+    {
+        $hidden = new class($hiddenId) {
+            public function __construct(public int $user_id)
+            {
+            }
+
+            public function canViewBasicProfile(&$error = null): bool
+            {
+                return false;
+            }
+        };
+
+        return new class(\XF::app(), $hidden) {
+            public function __construct(private object $app, private object $hidden)
+            {
+            }
+
+            public function finder(string $name): object
+            {
+                if ($name !== 'XF:User') {
+                    return $this->app->finder($name);
+                }
+                return new class($this->hidden) {
+                    public function __construct(private object $hidden)
+                    {
+                    }
+
+                    public function where(string $column, array $ids): self
+                    {
+                        return $this;
+                    }
+
+                    public function fetch(): object
+                    {
+                        return new \XF\Mvc\Entity\ArrayCollection([$this->hidden->user_id => $this->hidden]);
+                    }
+                };
+            }
+        };
     }
 
     /**

@@ -17,6 +17,9 @@ abstract class IntegrationTestCase extends TestCase
     /** @var array<string, mixed> */
     protected array $earningOptionSnapshot = [];
 
+    /** @var int[] Threads made by createThreadAs(), for deleteTestThreads(). */
+    protected array $threadIds = [];
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -124,6 +127,89 @@ abstract class IntegrationTestCase extends TestCase
             } catch (\Throwable $e) {
                 $db->delete('xf_user', 'user_id = ?', [$userId]);
             }
+        }
+    }
+
+    /**
+     * Start a thread as a member, through the real creator service.
+     */
+    protected function createThreadAs(
+        int $userId,
+        \XF\Entity\Forum $forum,
+        string $title,
+        string $state = 'visible'
+    ): \XF\Entity\Thread {
+        \XF::setVisitor(\XF::em()->find('XF:User', $userId));
+        $creator = \XF::app()->service(\XF\Service\Thread\CreatorService::class, $forum);
+        $creator->setPerformValidations(false);
+        $creator->setContent($title, 'OC integration test body.');
+        $creator->setDiscussionState($state);
+        if (!$creator->validate($errors)) {
+            $this->fail('Thread create failed: ' . json_encode($errors));
+        }
+        $thread = $creator->save();
+        $this->threadIds[] = (int)$thread->thread_id;
+        return $thread;
+    }
+
+    /**
+     * Reply to a thread as a member, through the real replier service.
+     */
+    protected function createReplyAs(
+        int $userId,
+        \XF\Entity\Thread $thread,
+        string $state = 'visible'
+    ): \XF\Entity\Post {
+        \XF::setVisitor(\XF::em()->find('XF:User', $userId));
+        $fresh = \XF::em()->find('XF:Thread', (int)$thread->thread_id);
+        $replier = \XF::app()->service(\XF\Service\Thread\ReplierService::class, $fresh);
+        $replier->setPerformValidations(false);
+        $replier->setMessage('OC integration test reply ' . uniqid('', true));
+        $replier->getPost()->message_state = $state;
+        if (!$replier->validate($errors)) {
+            $this->fail('Reply create failed: ' . json_encode($errors));
+        }
+        return $replier->save();
+    }
+
+    protected function deleteTestThreads(): void
+    {
+        foreach (array_unique($this->threadIds) as $threadId) {
+            $this->deleteThread($threadId);
+        }
+        $this->threadIds = [];
+    }
+
+    protected function deleteThread(int $threadId): void
+    {
+        $thread = \XF::em()->find('XF:Thread', $threadId);
+        if ($thread && $thread->exists()) {
+            try {
+                \XF::app()->service(\XF\Service\Thread\DeleterService::class, $thread)->delete('hard');
+            } catch (\Throwable $e) {
+                \XF::db()->delete('xf_thread', 'thread_id = ?', [$threadId]);
+            }
+        }
+    }
+
+    /**
+     * Override one global permission for a member (or the guest when $userId
+     * is null), then restore the shared permission combination so random
+     * order stays clean.
+     */
+    protected function withPermission(?int $userId, string $permission, bool $value, callable $run)
+    {
+        $user = $userId ? \XF::em()->find('XF:User', $userId) : \XF::visitor();
+        $combinationId = (int)$user->permission_combination_id;
+        $cache = \XF::permissionCache();
+        $original = $cache->getGlobalPerms($combinationId) ?: [];
+        $modified = $original;
+        $modified['general'][$permission] = $value;
+        $cache->setGlobalPerms($combinationId, $modified);
+        try {
+            return $run();
+        } finally {
+            $cache->setGlobalPerms($combinationId, $original);
         }
     }
 }

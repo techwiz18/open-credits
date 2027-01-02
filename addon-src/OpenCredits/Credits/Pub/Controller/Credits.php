@@ -193,6 +193,9 @@ class Credits extends AbstractController
         if ($verdict === WalletView::SEND_TARGET_BLOCKED) {
             return $this->error('Credits cannot be transferred to that account.');
         }
+        if ($verdict !== WalletView::SEND_OK) {
+            return $this->noPermission();
+        }
 
         /** @var \OpenCredits\Credits\Service\Transact $svc */
         $svc = $this->service('OpenCredits\Credits:Transact');

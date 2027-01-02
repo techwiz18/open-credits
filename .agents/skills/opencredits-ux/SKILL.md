@@ -44,7 +44,7 @@ One option per surface/component, fixed order, defaults preserve current behavio
 | Per-member tab | `actionMember` | `credits_member.html` |
 | Retired GETs | `actionRedeem`, `actionTransfer` (redirect) | — |
 
-- `actionMember` passes `canSend`, `lockedTo`, `targetReceivable`, `senderBalance`, `currency`, `amountStep`; balances come from `$user.oc_balances`.
+- `actionMember` passes `sendVerdict` (a `WalletView::SEND_*` value), `lockedTo`, `senderBalance`, `currency`, `amountStep`; balances come from `$user.oc_balances`.
 - The per-member send form posts `oc_in_tab=1`; `actionTransferSave` redirects back to the **recipient's** profile tab (`#credits`).
 - When the wallet is embedded in the profile tab, its redeem/transfer forms post `oc_in_tab=1` + `oc_return_user_id` (the profile owner) so the action returns to `members/<owner>/#credits`, not `/credits`.
 - Wallet paging defaults to 10/page; the 10/20/50 per-page options are **links** in the history footer (below the pager). On the standalone wallet they use `credits`; inside the profile tab they use `credits/member?user_id=...` and `oc_credits_tab.js` reloads the pane. The choice persists in the session (`ocWalletPerPage`). Use `xf:pagenav` and keep `per_page` in its `params`; XF's pager class is `pageNav` (capital N).
