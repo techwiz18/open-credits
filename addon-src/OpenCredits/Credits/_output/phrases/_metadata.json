@@ -401,6 +401,54 @@
         "version_string": "0.10.1-dev",
         "hash": "4422dedaab10a3ad0a1f49d96591fa93"
     },
+    "ocadm_currency_delete_codes.txt": {
+        "global_cache": false,
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "f39879b7eea26788da19b326ff91dee0"
+    },
+    "ocadm_currency_delete_events.txt": {
+        "global_cache": false,
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "b5c3820b5ba338c2a00c9fad013f9e67"
+    },
+    "ocadm_currency_delete_history.txt": {
+        "global_cache": false,
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "3a7fc2840606dd5ca429f065b86a9712"
+    },
+    "ocadm_currency_delete_in_use.txt": {
+        "global_cache": false,
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "edf24e64637c1536396bbd268d55e095"
+    },
+    "ocadm_currency_delete_primary.txt": {
+        "global_cache": false,
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "c29e8a6a3415b25b736f27723b1c478a"
+    },
+    "ocadm_currency_precision_x.txt": {
+        "global_cache": false,
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "4a2024f188ca71b85f00d68becd765cd"
+    },
+    "ocadm_currency_primary_required.txt": {
+        "global_cache": false,
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "b096e85d1e3d5ed4f76b88a2c38e20c7"
+    },
+    "ocadm_currency_primary_state.txt": {
+        "global_cache": false,
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "09c943de126cd627a712a245f934fb69"
+    },
     "ocadm_currency_sample_x.txt": {
         "global_cache": false,
         "version_id": 927,

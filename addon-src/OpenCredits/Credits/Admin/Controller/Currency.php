@@ -71,57 +71,7 @@ class Currency extends AbstractController
         ]);
         $input['decimals'] = max(0, min(2, $input['decimals']));
 
-        $decimals = (int)$input['decimals'];
-        if (!$currency->isInsert() && $decimals < (int)$currency->decimals) {
-            $rounded = $this->service('OpenCredits\Credits:Transact')
-                ->ledgerWrite()
-                ->countUnrepresentableBalances((int)$currency->currency_id, $decimals);
-            if ($rounded) {
-                return $this->error(sprintf(
-                    'Lowering the precision would round %d member balance(s) that have more than %d decimal place(s).'
-                    . ' Round them with an adjust first, or keep the current precision.',
-                    $rounded,
-                    $decimals
-                ));
-            }
-        }
-
-        if ($input['is_primary'] && (!$input['active'] || !$input['visible'])) {
-            return $this->error('The primary currency must be active and visible.');
-        }
-
-        if (!$input['is_primary'] && $currency->is_primary) {
-            $otherPrimary = $this->finder('OpenCredits\Credits:Currency')
-                ->where('currency_id', '!=', $currency->currency_id ?: 0)
-                ->where('is_primary', 1)
-                ->fetchOne();
-            if (!$otherPrimary && !$currency->isInsert()) {
-                return $this->error('There must always be exactly one primary currency. Flag another currency primary first.');
-            }
-        }
-
-        $wasPrimary = (bool)$currency->is_primary;
-
-        $form = $this->formAction();
-        $form->basicEntitySave($currency, $input);
-        $form->apply(function () use ($currency, $input, $wasPrimary) {
-            if ($input['is_primary'] && !$wasPrimary) {
-                // Exactly one primary: clear the flag everywhere else and
-                // resync the legacy balance column to the new primary.
-                $this->app->db()->query(
-                    'UPDATE xf_oc_currency SET is_primary = 0 WHERE currency_id != ?',
-                    $currency->currency_id
-                );
-                /** @var \OpenCredits\Credits\Service\Transact $svc */
-                $svc = $this->service('OpenCredits\Credits:Transact');
-                $svc->requestCache()->invalidate();
-                // A new primary has never been burned: mark the last run now
-                // so the next cron does not fire an immediate surprise pass.
-                $svc->demurrageRunner()->seedLastRun(\XF::$time, (int)$currency->decimals);
-                $svc->rebuildAllBalancesFully();
-            }
-        });
-        $form->run();
+        $this->formAction()->basicEntitySave($currency, $input)->run();
 
         return $this->redirect($this->buildLink('oc-currencies'));
     }
@@ -129,50 +79,6 @@ class Currency extends AbstractController
     public function actionDelete(ParameterBag $params): \XF\Mvc\Reply\AbstractReply
     {
         $currency = $this->assertCurrencyExists($params->currency_id);
-
-        if ($currency->is_primary) {
-            return $this->error('The primary currency cannot be deleted. Make another currency primary first, or deactivate it instead.');
-        }
-
-        $eventCount = $this->finder('OpenCredits\Credits:CreditEvent')
-            ->where('currency_id', $currency->currency_id)
-            ->total();
-        if ($eventCount) {
-            return $this->error('This currency still has earning events. Delete or reassign them first.');
-        }
-
-        $historyCount = (int)$this->app->db()->fetchOne(
-            'SELECT COUNT(*) FROM xf_oc_transaction WHERE currency_id = ?',
-            $currency->currency_id
-        );
-        if ($historyCount) {
-            return $this->error('This currency has transaction history. Deactivate it instead of deleting.');
-        }
-
-        $codeCount = $this->finder('OpenCredits\Credits:Code')
-            ->where('currency_id', $currency->currency_id)
-            ->total();
-        if ($codeCount) {
-            return $this->error('This currency still has redeem codes. Delete or reassign them first.');
-        }
-
-        // Pruning can leave a currency with no transaction rows but live
-        // balance/snapshot rows. Block deletion rather than orphan them.
-        $balanceCount = (int)$this->app->db()->fetchOne(
-            'SELECT COUNT(*) FROM xf_oc_balance WHERE currency_id = ?',
-            $currency->currency_id
-        );
-        $snapshotCount = (int)$this->app->db()->fetchOne(
-            'SELECT COUNT(*) FROM xf_oc_snapshot WHERE currency_id = ?',
-            $currency->currency_id
-        );
-        $chargeCount = (int)$this->app->db()->fetchOne(
-            'SELECT COUNT(*) FROM xf_oc_charge WHERE currency_id = ?',
-            $currency->currency_id
-        );
-        if ($balanceCount || $snapshotCount || $chargeCount) {
-            return $this->error('This currency still has balances, pruned snapshots, or premium-content purchases. Deactivate it instead of deleting.');
-        }
 
         /** @var DeletePlugin $plugin */
         $plugin = $this->plugin(DeletePlugin::class);

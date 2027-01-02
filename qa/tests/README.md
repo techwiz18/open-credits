@@ -220,6 +220,11 @@ Covered today:
   (balances; send form for other members; no history for self; single-currency
   self tab uses the wallet).
 
+- `CurrencyLifecycleTest` — the rules on the `Currency` entity: the precision
+  guard and stored-scale limit, the active and visible primary, the last-primary
+  guard, each deletion check, and a primary switch that clears the old flag,
+  seeds the demurrage last run and recopies the mirror without a rebuild.
+
 All clean up in `tearDown()`.
 
 Why not hampel/xenforo-test-framework? For XF 2.3 on PHP 8.2 it requires

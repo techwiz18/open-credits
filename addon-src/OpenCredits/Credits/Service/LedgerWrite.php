@@ -221,6 +221,16 @@ class LedgerWrite
     }
 
     /**
+     * Copy the current primary's stored balances into the mirror after a
+     * primary switch. No balance changes, so nothing is rebuilt.
+     */
+    public function recopyPrimaryMirror(): void
+    {
+        $this->resyncPrimaryMirror(null, null);
+        $this->cache->invalidate();
+    }
+
+    /**
      * How many stored balances a lower precision would round. The balance
      * column keeps two decimals whatever the currency says, so the test is
      * the value's own round-trip at the new precision: a non-zero count
