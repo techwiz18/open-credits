@@ -24,8 +24,12 @@ _Avoid_: paywall check, exemption list, paid cache
 What one member sees and can buy on one piece of charged content: the charge access verdict, the price and, when the content is locked and they cannot buy it, the reason. Unrelated to quoting a post.
 _Avoid_: bare "quote", offer, price check
 
+**Earning record**:
+The lasting fact that a post or thread has already earned in a currency. It outlives the ledger row that paid it, so history prune never makes content earn again.
+_Avoid_: dedupe key, paid flag, award marker
+
 **Historical backfill**:
-A one-off, resumable payout of the content an event already had when the run started, so posts and threads created before then earn what the live path would have paid. Preview and run share one tally, so the promised member count is the paid member count.
+A one-off, resumable payout for the content an event already had when the run started. It pays each post or thread that has no earning record in the event's currency, applying award eligibility but not daily caps, so content the live path refused under a cap or the daily faucet is paid too. Forcing a run repeats an earlier backfill but never pays again for content that earned live. Preview and run share one tally, so the promised member count is the paid member count.
 _Avoid_: retrofit, re-award, batch payout
 
 **History prune**:
