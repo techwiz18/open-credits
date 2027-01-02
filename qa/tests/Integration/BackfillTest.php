@@ -6,6 +6,7 @@ namespace OpenCredits\Credits\Tests\Integration;
 
 use OpenCredits\Credits\Job\Backfill;
 use OpenCredits\Credits\Service\BackfillRunner;
+use OpenCredits\Credits\Service\WalletHistory;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -138,27 +139,23 @@ class BackfillTest extends TestCase
 
         $this->backfill([$this->eventId], 0, false);
 
-        $txns = \XF::finder('OpenCredits\Credits:Transaction')
-            ->where('event_id', $this->eventId)
-            ->where('note', 'Historical backfill')
-            ->fetch();
-        $this->assertGreaterThan(0, $txns->count());
-
-        $request = new \XF\Http\Request(
-            \XF::app()->inputFilterer(),
-            [],
-            [],
-            [],
-            ['REQUEST_METHOD' => 'GET']
+        $row = $this->db->fetchRow(
+            'SELECT user_id, currency_id FROM xf_oc_transaction'
+            . " WHERE event_id = ? AND note = 'Historical backfill' ORDER BY transaction_id LIMIT 1",
+            [$this->eventId]
         );
-        $controller = \XF::app()->controller(\OpenCredits\Credits\Pub\Controller\Credits::class, $request);
-        $ref = new \ReflectionMethod($controller, 'buildHistoryEntries');
-        $ref->setAccessible(true);
-        $entries = $ref->invoke($controller, $txns);
+        $this->assertNotEmpty($row);
 
-        $this->assertSame('Historical backfill', $entries[0]['label']);
-        $this->assertNull($entries[0]['detailThread']);
-        $this->assertNull($entries[0]['detailUser']);
+        $user = \XF::em()->find('XF:User', (int)$row['user_id']);
+        $entries = (new WalletHistory(\XF::app()))
+            ->page($user, (int)$row['currency_id'], 1, 1000)['entries'];
+
+        $backfilled = array_values(array_filter($entries, function (array $entry): bool {
+            return $entry['label'] === 'Historical backfill';
+        }));
+        $this->assertNotEmpty($backfilled);
+        $this->assertNull($backfilled[0]['detailThread']);
+        $this->assertNull($backfilled[0]['detailUser']);
     }
 
     public function testFailedLegAbortsTheBatchAndStaysResumable(): void
