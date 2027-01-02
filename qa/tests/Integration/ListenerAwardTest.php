@@ -41,9 +41,6 @@ class ListenerAwardTest extends IntegrationTestCase
     protected array $testUserIds = [];
 
     /** @var int[] */
-    protected array $threadIds = [];
-
-    /** @var int[] */
     protected array $reactionIds = [];
 
     protected function setUp(): void
@@ -94,17 +91,7 @@ class ListenerAwardTest extends IntegrationTestCase
             }
             $this->reactionIds = [];
 
-            foreach (array_unique($this->threadIds) as $threadId) {
-                $thread = \XF::em()->find('XF:Thread', $threadId);
-                if ($thread && $thread->exists()) {
-                    try {
-                        \XF::app()->service(\XF\Service\Thread\DeleterService::class, $thread)->delete('hard');
-                    } catch (\Throwable $e) {
-                        $this->db->delete('xf_thread', 'thread_id = ?', [$threadId]);
-                    }
-                }
-            }
-            $this->threadIds = [];
+            $this->deleteTestThreads();
 
             foreach (array_unique($this->testUserIds) as $userId) {
                 $this->deleteUser($userId);
@@ -385,32 +372,13 @@ class ListenerAwardTest extends IntegrationTestCase
 
     protected function createThread(string $title, string $state = 'visible'): Thread
     {
-        \XF::setVisitor(\XF::em()->find('XF:User', $this->authorId));
         $forum = \XF::em()->find('XF:Forum', $this->forumNodeId);
-        $creator = \XF::app()->service(\XF\Service\Thread\CreatorService::class, $forum);
-        $creator->setPerformValidations(false);
-        $creator->setContent($title, 'OC listener test body.');
-        $creator->setDiscussionState($state);
-        if (!$creator->validate($errors)) {
-            $this->fail('Thread create failed: ' . json_encode($errors));
-        }
-        $thread = $creator->save();
-        $this->threadIds[] = (int)$thread->thread_id;
-        return $thread;
+        return $this->createThreadAs($this->authorId, $forum, $title, $state);
     }
 
     protected function createReply(Thread $thread, string $state = 'visible'): Post
     {
-        \XF::setVisitor(\XF::em()->find('XF:User', $this->authorId));
-        $fresh = \XF::em()->find('XF:Thread', (int)$thread->thread_id);
-        $replier = \XF::app()->service(\XF\Service\Thread\ReplierService::class, $fresh);
-        $replier->setPerformValidations(false);
-        $replier->setMessage('OC listener test reply ' . uniqid('', true));
-        $replier->getPost()->message_state = $state;
-        if (!$replier->validate($errors)) {
-            $this->fail('Reply create failed: ' . json_encode($errors));
-        }
-        return $replier->save();
+        return $this->createReplyAs($this->authorId, $thread, $state);
     }
 
     protected function createReaction(
@@ -498,11 +466,7 @@ class ListenerAwardTest extends IntegrationTestCase
             ->where('title', 'LIKE', 'OC listener test %')
             ->fetch();
         foreach ($threads as $thread) {
-            try {
-                \XF::app()->service(\XF\Service\Thread\DeleterService::class, $thread)->delete('hard');
-            } catch (\Throwable $e) {
-                $this->db->delete('xf_thread', 'thread_id = ?', [(int)$thread->thread_id]);
-            }
+            $this->deleteThread((int)$thread->thread_id);
         }
     }
 }

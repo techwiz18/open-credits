@@ -10,7 +10,7 @@ use OpenCredits\Credits\Entity\Currency;
  * One answer to "what does the wallet show": which currencies are viewable,
  * which one is selected (request → primary → lowest id), the viewer's balance,
  * the amount input step, the wallet's show flags and pager/switch/form links,
- * and whether the profile tab is the wallet or the member card.
+ * the send verdict, and whether the profile tab is the wallet or the member card.
  *
  * The controller, the User entity getters, the top-holders widget and both
  * wallet templates read this module, so selection order and visibility cannot
@@ -19,6 +19,12 @@ use OpenCredits\Credits\Entity\Currency;
 final class WalletView
 {
     public const PER_PAGE_OPTIONS = [10, 20, 50];
+
+    public const SEND_DISABLED = 'disabled';
+    public const SEND_NO_PERMISSION = 'no_permission';
+    public const SEND_SENDER_BLOCKED = 'sender_blocked';
+    public const SEND_TARGET_BLOCKED = 'target_blocked';
+    public const SEND_OK = 'ok';
 
     /** @var mixed XenForo app */
     protected $app;
@@ -149,7 +155,7 @@ final class WalletView
      * The wallet's show flags. Balance is hidden when the embedded single-
      * currency tab already shows it above the wallet (and profile stats are on).
      *
-     * @return array{showBalance: bool, showRedeem: bool, showTransfer: bool}
+     * @return array{showBalance: bool, showRedeem: bool}
      */
     public function showFlags(bool $inProfileTab): array
     {
@@ -161,8 +167,28 @@ final class WalletView
                 (bool)$options->ocShowProfileStats
             ),
             'showRedeem' => (bool)$options->ocShowWalletRedeem,
-            'showTransfer' => (bool)$options->ocShowTransfer,
         ];
+    }
+
+    /**
+     * Whether the sender may send credits, to the target when there is one:
+     * the one answer for the wallet page, the profile tab and the transfer
+     * POST. The POST passes $applyDisplayOption = false, because the transfer
+     * option hides forms without refusing transfers.
+     *
+     * @param mixed $sender User entity
+     * @param mixed $target User entity, or null when no recipient is chosen
+     */
+    public function sendVerdict($sender, $target = null, bool $applyDisplayOption = true): string
+    {
+        return self::sendVerdictFor(
+            !$applyDisplayOption || (bool)$this->app->options()->ocShowTransfer,
+            (bool)$sender->hasPermission('general', 'ocTransfer'),
+            AccountStanding::canSend((string)$sender->user_state, !empty($sender->is_banned)),
+            $target === null
+                ? null
+                : AccountStanding::canReceive((string)$target->user_state, !empty($target->is_banned))
+        );
     }
 
     /**
@@ -335,6 +361,31 @@ final class WalletView
             return 'member';
         }
         return $currencyCount <= 1 ? 'wallet' : 'member';
+    }
+
+    /**
+     * The first reason that stops a send, in this order; a null target (the
+     * wallet page) skips the target check.
+     */
+    public static function sendVerdictFor(
+        bool $displayEnabled,
+        bool $hasPermission,
+        bool $senderCanSend,
+        ?bool $targetCanReceive
+    ): string {
+        if (!$displayEnabled) {
+            return self::SEND_DISABLED;
+        }
+        if (!$hasPermission) {
+            return self::SEND_NO_PERMISSION;
+        }
+        if (!$senderCanSend) {
+            return self::SEND_SENDER_BLOCKED;
+        }
+        if ($targetCanReceive === false) {
+            return self::SEND_TARGET_BLOCKED;
+        }
+        return self::SEND_OK;
     }
 
     /**

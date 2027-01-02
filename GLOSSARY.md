@@ -44,6 +44,10 @@ _Avoid_: static cache, balance cache, render cache
 The currency selection, visibility and amount step one member sees on the wallet page and the profile tab, resolved once so every surface agrees.
 _Avoid_: wallet page state, view model, viewable currencies
 
+**Send verdict**:
+The one answer to whether a member may send credits, to a given recipient or to anyone: `disabled`, `no_permission`, `sender_blocked`, `target_blocked` or `ok`, resolved in that order (`disabled` hides forms only; the transfer POST ignores it). The wallet page, the profile tab and the transfer POST use the same verdict.
+_Avoid_: can-send flag, transfer check, receivable
+
 **Release-ready**:
 A tree state that has passed every gate a release tag requires, so tagging it needs no further code changes.
 _Avoid_: stable, green, shippable

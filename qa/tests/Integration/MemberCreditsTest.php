@@ -6,7 +6,7 @@ namespace OpenCredits\Credits\Tests\Integration;
 
 use OpenCredits\Credits\Pub\Controller\Credits;
 use OpenCredits\Credits\Service\WalletView;
-use PHPUnit\Framework\TestCase;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * The two credits surfaces: the wallet page (/credits) owns the balance,
@@ -15,7 +15,7 @@ use PHPUnit\Framework\TestCase;
  *
  * Runs against the licensed dev forum and cleans its own seeded rows.
  */
-class MemberCreditsTest extends TestCase
+class MemberCreditsTest extends IntegrationTestCase
 {
     protected const SEED_TRIGGER = 'octest_wallet';
 
@@ -28,6 +28,7 @@ class MemberCreditsTest extends TestCase
 
     protected function setUp(): void
     {
+        parent::setUp();
         if (!class_exists('XF', false) || !\XF::app()) {
             $this->markTestSkipped('Set OC_XF_ROOT to a licensed XenForo install to run integration tests.');
         }
@@ -54,6 +55,7 @@ class MemberCreditsTest extends TestCase
     {
         $this->cleanup();
         \XF::setVisitor(null);
+        parent::tearDown();
     }
 
     public function testWalletPaginatesAtTenByDefault(): void
@@ -345,6 +347,138 @@ class MemberCreditsTest extends TestCase
         $this->assertFalse($params['isSelf']);
         $this->assertSame($other->username, $params['lockedTo']);
         $this->assertSame($this->otherId, (int)$params['user']->user_id);
+    }
+
+    public function testBothSidesBlockedReportsTheSender(): void
+    {
+        $options = \XF::app()->options();
+        $originalTransfer = $options->ocShowTransfer;
+        // The display option must not reach the POST.
+        $options->ocShowTransfer = false;
+
+        try {
+            $this->withStanding(['is_banned' => 1], ['is_banned' => 1], function () {
+                $recipient = \XF::em()->find('XF:User', $this->otherId);
+                $request = new \XF\Http\Request(
+                    \XF::app()->inputFilterer(),
+                    ['to' => $recipient->username, 'amount' => 1, 'currency_id' => $this->currencyId],
+                    [],
+                    [],
+                    ['REQUEST_METHOD' => 'POST']
+                );
+                $reply = \XF::app()->controller(Credits::class, $request)
+                    ->actionTransferSave(new \XF\Mvc\ParameterBag([]));
+
+                $this->assertInstanceOf(\XF\Mvc\Reply\Error::class, $reply);
+                $this->assertSame(
+                    'Credits cannot be transferred from that account.',
+                    (string)$reply->getErrors()[0]
+                );
+            });
+        } finally {
+            $options->ocShowTransfer = $originalTransfer;
+        }
+    }
+
+    /**
+     * @return array<string, array{array, array, bool, bool, bool, 5?: bool}>
+     */
+    public static function surfaceVerdicts(): array
+    {
+        // A ban blocks both sending and receiving. Other account stages would
+        // also swap the member to guest permissions, hiding the standing rule.
+        $ok = ['is_banned' => 0];
+        $blocked = ['is_banned' => 1];
+
+        // sender, target, display option, member tab form, cannot-receive notice,
+        // sender holds ocTransfer (default true)
+        return [
+            'ok' => [$ok, $ok, true, true, false],
+            'target blocked' => [$ok, $blocked, true, false, true],
+            'sender blocked' => [$blocked, $ok, true, false, false],
+            'both blocked' => [$blocked, $blocked, true, false, false],
+            'display off' => [$ok, $ok, false, false, false],
+            'display off, target blocked' => [$ok, $blocked, false, false, false],
+            'no permission' => [$ok, $ok, true, false, false, false],
+            'no permission, target blocked' => [$ok, $blocked, true, false, false, false],
+        ];
+    }
+
+    #[DataProvider('surfaceVerdicts')]
+    public function testSurfacesRenderTheSendVerdict(
+        array $sender,
+        array $target,
+        bool $display,
+        bool $tabForm,
+        bool $notice,
+        bool $permitted = true
+    ): void {
+        $options = \XF::app()->options();
+        $originalTransfer = $options->ocShowTransfer;
+        $originalTab = $options->ocShowProfileTab;
+        $options->ocShowTransfer = $display;
+        $options->ocShowProfileTab = true;
+
+        try {
+            $this->withPermission($this->memberId, 'ocTransfer', $permitted, function () use (
+                $sender,
+                $target,
+                $display,
+                $tabForm,
+                $notice,
+                $permitted
+            ): void {
+                $this->withStanding($sender, $target, function () use ($sender, $display, $tabForm, $notice, $permitted) {
+                    $tab = $this->renderTrackedTemplate('credits_member', $this->callMember($this->otherId)->getParams());
+                    $this->assertSame($tabForm, str_contains($tab, 'transfer-save'));
+                    $this->assertSame(
+                        $notice,
+                        str_contains($tab, (string)\XF::phrase('oc_cannot_receive'))
+                    );
+
+                    // The wallet page has no target: only the sender side counts.
+                    $wallet = $this->renderTrackedTemplate('credits_index', $this->callIndex(1)->getParams());
+                    $this->assertSame(
+                        $display && $permitted && !$sender['is_banned'],
+                        str_contains($wallet, 'transfer-save')
+                    );
+                });
+            });
+        } finally {
+            $options->ocShowTransfer = $originalTransfer;
+            $options->ocShowProfileTab = $originalTab;
+        }
+    }
+
+    /**
+     * Put the sender (the visitor) and the target in the given account state
+     * for the duration of the callback, then restore both rows.
+     */
+    protected function withStanding(array $sender, array $target, callable $run): void
+    {
+        $changes = [$this->memberId => $sender, $this->otherId => $target];
+        $original = [];
+        foreach ($changes AS $userId => $change) {
+            $original[$userId] = $this->db->fetchRow(
+                'SELECT user_state, is_banned FROM xf_user WHERE user_id = ?',
+                [$userId]
+            );
+        }
+
+        try {
+            foreach ($changes AS $userId => $change) {
+                $this->db->update('xf_user', $change, 'user_id = ?', [$userId]);
+            }
+            \XF::em()->clearEntityCache();
+            \XF::setVisitor(\XF::em()->find('XF:User', $this->memberId));
+
+            $run();
+        } finally {
+            foreach ($original AS $userId => $row) {
+                $this->db->update('xf_user', $row, 'user_id = ?', [$userId]);
+            }
+            \XF::em()->clearEntityCache();
+        }
     }
 
     public function testTransferSaveIsRateLimited(): void

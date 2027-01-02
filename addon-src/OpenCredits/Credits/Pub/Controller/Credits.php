@@ -6,7 +6,7 @@ namespace OpenCredits\Credits\Pub\Controller;
 
 use OpenCredits\Credits\Entity\Currency;
 use OpenCredits\Credits\Service\AccountStanding;
-use OpenCredits\Credits\Service\Ledger;
+use OpenCredits\Credits\Service\WalletHistory;
 use OpenCredits\Credits\Service\WalletView;
 use XF\Mvc\ParameterBag;
 use XF\Mvc\Reply\AbstractReply;
@@ -14,6 +14,9 @@ use XF\Pub\Controller\AbstractController;
 
 class Credits extends AbstractController
 {
+    /** @var WalletView|null */
+    protected $walletView;
+
     public function actionIndex(ParameterBag $params): AbstractReply
     {
         $visitor = \XF::visitor();
@@ -38,25 +41,11 @@ class Credits extends AbstractController
         $currency = $this->viewableCurrency();
         $currencyId = (int)$currency->currency_id;
 
-        // Standing, not just permission: the send form only renders when the
-        // transfer endpoint would accept it.
-        $canSend = $visitor->hasPermission('general', 'ocTransfer')
-            && AccountStanding::canSend((string)$visitor->user_state, !empty($visitor->is_banned));
         $page = $this->filter('page', 'uint');
         $requestedPerPage = (int)$this->filter('per_page', 'uint');
         $perPage = $view->perPage($requestedPerPage ?: null);
 
-        $finder = $this->finder('OpenCredits\Credits:Transaction')
-            ->where('user_id', $visitor->user_id)
-            ->where('currency_id', $currencyId)
-            ->order('log_date', 'DESC')->order('transaction_id', 'DESC');
-
-        $total = $finder->total();
-        $pages = max(1, (int)ceil($total / $perPage));
-        if ($page > $pages) {
-            $page = $pages;
-        }
-        $transactions = $finder->limitByPage($page, $perPage)->fetch();
+        $history = (new WalletHistory($this->app))->page($visitor, $currencyId, $page, $perPage);
 
         $flags = $view->showFlags($inProfileTab);
 
@@ -65,121 +54,17 @@ class Credits extends AbstractController
             'currencies' => $view->viewable(),
             'showBalance' => $flags['showBalance'],
             'balance' => $view->balanceFor((int)$visitor->user_id, $currencyId),
-            'entries' => $this->buildHistoryEntries($transactions),
-            'page' => $page,
+            'entries' => $history['entries'],
+            'page' => $history['page'],
             'perPage' => $perPage,
             'perPageOptions' => WalletView::PER_PAGE_OPTIONS,
-            'total' => $total,
-            'canSend' => $canSend,
+            'total' => $history['total'],
+            'sendVerdict' => $view->sendVerdict($visitor),
             'showRedeem' => $flags['showRedeem'],
-            'showTransfer' => $flags['showTransfer'],
             'switchUrls' => $view->switchUrls($inProfileTab, (int)$visitor->user_id, $currencyId),
             'formHidden' => $view->formHidden($inProfileTab, (int)$visitor->user_id),
             'amountStep' => $view->step((int)$currency->decimals),
         ] + $view->pager($inProfileTab, (int)$visitor->user_id, $currencyId, $perPage);
-    }
-
-    /**
-     * Turns transaction entities into display rows, resolving counterparties
-     * and content links in bulk (no per-row queries).
-     */
-    protected function buildHistoryEntries(\XF\Mvc\Entity\ArrayCollection $transactions): array
-    {
-        $userIds = [];
-        $threadIds = [];
-        $postIds = [];
-        foreach ($transactions as $txn) {
-            if (Ledger::isBackfillNote((string)($txn->note ?? ''))) {
-                // Backfill rows aggregate many items; content_id is 0 (or the
-                // member id for a per-member run), so never treat it as a link.
-                continue;
-            }
-            if ($txn->trigger === Ledger::TRIGGER_TRANSFER) {
-                $userIds[] = (int)$txn->content_id;
-            } elseif ($txn->trigger === Ledger::TRIGGER_THREAD
-                || ($txn->trigger === Ledger::TRIGGER_REACTION && $txn->content_type === 'thread')
-            ) {
-                $threadIds[] = (int)$txn->content_id;
-            } elseif ($txn->trigger === Ledger::TRIGGER_POST
-                || ($txn->trigger === Ledger::TRIGGER_REACTION && $txn->content_type === 'post')
-            ) {
-                $postIds[] = (int)$txn->content_id;
-            } elseif ($txn->trigger === Ledger::TRIGGER_CHARGE && $txn->content_type === 'post') {
-                $postIds[] = (int)$txn->content_id;
-            }
-        }
-
-        $users = $userIds
-            ? $this->finder('XF:User')->where('user_id', $userIds)->fetch()->toArray()
-            : [];
-        $threads = $threadIds
-            ? $this->finder('XF:Thread')->where('thread_id', $threadIds)->fetch()->toArray()
-            : [];
-        $posts = $postIds
-            ? $this->finder('XF:Post')->where('post_id', $postIds)->fetch()->toArray()
-            : [];
-        $postThreadIds = [];
-        foreach ($posts as $postId => $post) {
-            $postThreadIds[] = (int)$post->thread_id;
-        }
-        $postThreads = $postThreadIds
-            ? $this->finder('XF:Thread')->where('thread_id', array_unique($postThreadIds))->fetch()->toArray()
-            : [];
-
-        $entries = [];
-        foreach ($transactions as $txn) {
-            $amount = (float)$txn->amount;
-            $entry = [
-                'label' => Ledger::label((string)$txn->trigger),
-                'detail' => '',
-                'detailUser' => null,
-                'detailThread' => null,
-                'amount' => $amount,
-                'logDate' => (int)$txn->log_date,
-            ];
-            if (Ledger::isBackfillNote((string)($txn->note ?? ''))) {
-                $entry['label'] = Ledger::NOTE_BACKFILL;
-            } elseif ($txn->trigger === Ledger::TRIGGER_TRANSFER) {
-                $entry['label'] = $amount < 0 ? 'Transfer sent' : 'Transfer received';
-                $otherId = (int)$txn->content_id;
-                if (isset($users[$otherId]) && $users[$otherId]->canViewBasicProfile($profileError)) {
-                    $entry['detailUser'] = $users[$otherId];
-                }
-            } elseif ($txn->trigger === Ledger::TRIGGER_THREAD
-                || ($txn->trigger === Ledger::TRIGGER_REACTION && $txn->content_type === 'thread')
-            ) {
-                $threadId = (int)$txn->content_id;
-                if (isset($threads[$threadId]) && $threads[$threadId]->canView()) {
-                    $entry['detailThread'] = $threads[$threadId];
-                    if ($txn->trigger === Ledger::TRIGGER_REACTION) {
-                        $entry['detail'] = 'on';
-                    }
-                }
-            } elseif ($txn->trigger === Ledger::TRIGGER_POST
-                || ($txn->trigger === Ledger::TRIGGER_REACTION && $txn->content_type === 'post')
-            ) {
-                $postId = (int)$txn->content_id;
-                if (isset($posts[$postId]) && $posts[$postId]->canView()) {
-                    $threadId = (int)$posts[$postId]->thread_id;
-                    if (isset($postThreads[$threadId]) && $postThreads[$threadId]->canView()) {
-                        $entry['detailThread'] = $postThreads[$threadId];
-                        $entry['detail'] = $txn->trigger === Ledger::TRIGGER_REACTION ? 'on your reply in' : 'in reply to';
-                    }
-                }
-            } elseif ($txn->trigger === Ledger::TRIGGER_CHARGE) {
-                $entry['label'] = $amount < 0 ? 'Premium content unlocked' : 'Premium content sold';
-                $postId = (int)$txn->content_id;
-                if (isset($posts[$postId]) && $posts[$postId]->canView()) {
-                    $threadId = (int)$posts[$postId]->thread_id;
-                    if (isset($postThreads[$threadId]) && $postThreads[$threadId]->canView()) {
-                        $entry['detailThread'] = $postThreads[$threadId];
-                        $entry['detail'] = 'in';
-                    }
-                }
-            }
-            $entries[] = $entry;
-        }
-        return $entries;
     }
 
     public function actionMember(ParameterBag $params): AbstractReply
@@ -209,14 +94,7 @@ class Credits extends AbstractController
         // Per-member card: balances + a send form locked to this member.
         $view = $this->walletView();
         $currency = $this->viewableCurrency(0);
-        $flags = $view->showFlags(false);
-        $canSend = $visitor->hasPermission('general', 'ocTransfer')
-            && AccountStanding::canSend((string)$visitor->user_state, !empty($visitor->is_banned));
         $lockedTo = $isSelf ? '' : $user->username;
-        $targetReceivable = AccountStanding::canReceive(
-            (string)$user->user_state,
-            !empty($user->is_banned)
-        );
 
         return $this->view(
             'OpenCredits\Credits:Credits\Member',
@@ -226,18 +104,19 @@ class Credits extends AbstractController
                 'isSelf' => $isSelf,
                 'currency' => $currency,
                 'senderBalance' => $view->balanceFor((int)$visitor->user_id, (int)$currency->currency_id),
-                'canSend' => $canSend,
+                'sendVerdict' => $view->sendVerdict($visitor, $user),
                 'lockedTo' => $lockedTo,
-                'targetReceivable' => $targetReceivable,
-                'showTransfer' => $flags['showTransfer'],
                 'amountStep' => $view->step((int)$currency->decimals),
             ]
         );
     }
 
+    /**
+     * One view per request, so its viewable-currency memo is reused.
+     */
     protected function walletView(): WalletView
     {
-        return new WalletView($this->app);
+        return $this->walletView ??= new WalletView($this->app);
     }
 
     /**
@@ -279,9 +158,13 @@ class Credits extends AbstractController
         $ocInTab = (bool)$this->filter('oc_in_tab', 'bool');
 
         $visitor = \XF::visitor();
-        if (!$visitor->user_id || !$visitor->hasPermission('general', 'ocView')
-            || !$visitor->hasPermission('general', 'ocTransfer')
-        ) {
+        if (!$visitor->user_id || !$visitor->hasPermission('general', 'ocView')) {
+            return $this->noPermission();
+        }
+        // No target yet: permission is refused before any input is validated,
+        // standing is reported after it.
+        $view = $this->walletView();
+        if ($view->sendVerdict($visitor, null, false) === WalletView::SEND_NO_PERMISSION) {
             return $this->noPermission();
         }
 
@@ -303,11 +186,15 @@ class Credits extends AbstractController
         if ((int)$target->user_id === (int)$visitor->user_id) {
             return $this->error('You cannot transfer credits to yourself.');
         }
-        if (!AccountStanding::canReceive((string)$target->user_state, !empty($target->is_banned))) {
+        $verdict = $view->sendVerdict($visitor, $target, false);
+        if ($verdict === WalletView::SEND_SENDER_BLOCKED) {
+            return $this->error('Credits cannot be transferred from that account.');
+        }
+        if ($verdict === WalletView::SEND_TARGET_BLOCKED) {
             return $this->error('Credits cannot be transferred to that account.');
         }
-        if (!AccountStanding::canSend((string)$visitor->user_state, !empty($visitor->is_banned))) {
-            return $this->error('Credits cannot be transferred from that account.');
+        if ($verdict !== WalletView::SEND_OK) {
+            return $this->noPermission();
         }
 
         /** @var \OpenCredits\Credits\Service\Transact $svc */
