@@ -22,6 +22,7 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Service/Ledger.php` | Ledger vocabulary: the one trigger-label map (`label()`, award-only `eventTriggers()`), trigger constants, and stored markers (`NOTE_BACKFILL`, `NOTE_REACTION_PREFIX`) shared by history, alerts, and the prune guard |
 | `Service/AccountStanding.php` | **The one account-standing rule**: four verdicts (earn, receive, send, unlock) over one state table, pure so every money path reads the same decision |
 | `Service/WalletView.php` | **The one wallet view**: viewable currencies, selection order (requested → primary → lowest id), the viewer's balance, show flags, the send verdict, pager/switch/form URLs, amount step, and wallet-vs-member-tab mode. The controller, `XF/Entity/User` getters, the widget and both wallet templates read it |
+| `Service/WalletHistory.php` | **The one wallet history page**: `page(user, currencyId, page, perPage) → entries / total / page` — count and paged query, page clamped into range, display rows per trigger kind with counterparties and content links resolved in bulk and visibility checked against the current visitor. Reads only |
 | `Service/DemurrageRunner.php` | Demurrage pass lifecycle behind `run(batchSize, force, budget) → busy / done / resume`; owns the burn math (`burn()`) and the "pass can run" verdict, so preview and the pass share one formula; burns and orphan purges go through the `LedgerWrite` module supplied by `Transact` |
 | `Service/BackfillRunner.php` | Historical-backfill lifecycle behind `preview()`, `start(eventIds, scope, force) → ok / no_events / no_eligible_events / inactive_currencies` (resets markers) and `step(state, maxRunTime, batchSize, onBatch) → done or resume`; owns the candidate query, the content cutoff (only content created before the run, or the half-finished marker it resumes, started), the `AwardScope` tally, the batch loop and the resume/completion marker, so preview and the run share one query; ledger rows go through the `LedgerWrite` module supplied by `Transact` |
 | `Service/HistoryPrune.php` | **The one history-prune module**: `preview()`, `start(days)` (fixes the cutoff) and `step(state, maxRunTime, batchSize, onBatch) → done or resume` over one `deletable()` predicate and one current-day cutoff; batches per-member snapshots; `Transact::pruneHistory()` (one batch) and the admin Tools preview/run both go through it |
@@ -33,7 +34,7 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Entity/CreditEvent.php`, `Entity/Transaction.php` | Entity structures |
 | `BbCode/Charge.php` | `[charge=X]` renderer: formats the charge quote as body, locked box or author stats |
 | `XF/BbCode/Renderer/Html.php` | Class extension that resets per-message `[charge]` state as each render starts (XenForo reuses renderers) |
-| `Pub/Controller/Credits.php` | `/credits` wallet, `/credits/member` profile tab, redeem/transfer save; legacy transfer/redeem GETs redirect. Maps `WalletView` values into history/action params |
+| `Pub/Controller/Credits.php` | `/credits` wallet, `/credits/member` profile tab, redeem/transfer save; legacy transfer/redeem GETs redirect. Maps `WalletView` values and a `WalletHistory` page into view params |
 | `Widget/TopHolders.php` | "Top credit holders" leaderboard widget (top N by balance, one currency, `ocView`-gated); keeps only its guest gate — currency visibility/selection comes from `WalletView`. Lists strict `valid` accounts only — a display choice, not account standing |
 | `Cli/Command/Rebuild.php` | `oc-credits:rebuild` CLI (calls the service) |
 | `Cli/Command/Demurrage.php` | `oc-credits:demurrage` CLI (`--preview` or run now; calls the runner) |
@@ -336,7 +337,7 @@ change fires the `oc_credits_adjust` code event with
 * Domain logic that is not an XF service is a plain class under `Service/`
   (`Earning`, `EarningContext`, `EarnAlert`, `AwardScope`, `AccountStanding`,
   `InflationClamp`, `InflationMint`, `LedgerWrite`, `DemurrageRunner`,
-  `BackfillRunner`, `HistoryPrune`, `ContentCharge`, `ChargeAccess`, `WalletView`),
+  `BackfillRunner`, `HistoryPrune`, `ContentCharge`, `ChargeAccess`, `WalletView`, `WalletHistory`),
   constructed directly or through a `Transact` factory. You do not need
   `\XF::app()->service()` for it.
 * Award decisions go through `Service/Earning` via `EarningContext` with raw
