@@ -124,6 +124,12 @@ and `check.sh` runs and the pre-commit hook address the same stack. A bare
 `docker compose up -d` leaves the hook looking for a project named after the
 directory and silently skipping the PHP checks.
 
+The stack serves one checkout at a time. While its `web` container is running
+with another checkout mounted, `dev.sh up` and `dev.sh test` refuse, and the
+pre-commit hook skips the PHP checks. Once that checkout's claim in its
+`HANDOFF.md` is released, take the stack over with
+`OC_TAKE_STACK=1 ./scripts/dev.sh up`.
+
 Do not symlink `src/`, and do not keep `src/addon-src` or `src/addon-test`
 copies: the nested Docker binds (`./src` plus `./addon-src`) and PHPStan's
 autoloader then resolve a second, stale add-on. Reusing `COMPOSE_PROJECT_NAME`

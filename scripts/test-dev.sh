@@ -61,7 +61,17 @@ EOF
 # locally, pointing the container paths at the throwaway copy.
 cat > "$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
-if [ "${1:-}" = "compose" ] && { [ "${2:-}" = "up" ] || [ "${2:-}" = "ps" ]; }; then
+# STUB_MOUNT, when set, is the add-on directory a running web container mounts.
+if [ "${1:-}" = "inspect" ]; then
+    printf '%s\n' "${STUB_MOUNT:-}"
+    exit 0
+fi
+if [ "${1:-}" = "compose" ] && [ "${2:-}" = "ps" ]; then
+    [ -z "${STUB_MOUNT:-}" ] || echo stub-web
+    exit 0
+fi
+if [ "${1:-}" = "compose" ] && [ "${2:-}" = "up" ]; then
+    : > "${UP_LOG:?}"
     exit 0
 fi
 payload="${!#}"
@@ -77,6 +87,8 @@ cat > "$repo/qa/vendor/bin/phpunit" <<'EOF'
 : > "${ARGV_LOG:?}"
 printf 'RUN\n' >> "$ARGV_LOG"
 for a in "$@"; do printf '%s\n' "$a" >> "$ARGV_LOG"; done
+[ -z "${STUB_PHPUNIT_OUT:-}" ] || echo "$STUB_PHPUNIT_OUT"
+exit "${STUB_PHPUNIT_RC:-0}"
 EOF
 cat > "$repo/qa/vendor/bin/phpstan" <<'EOF'
 #!/usr/bin/env bash
@@ -100,6 +112,7 @@ run() {
   PATH="$tmp/bin:$PATH" ARGV_LOG="$argv_log" STAN_LOG="$stan_log" \
     PHP_LOG="$php_log" GITLEAKS_LOG="$gitleaks_log" \
     STUB_QATMP="$repo/src/.qatmp" STUB_ADDON="$repo/addon-src/OpenCredits/Credits" \
+    UP_LOG="$tmp/up" \
     "$repo/scripts/dev.sh" "$@"
 }
 
@@ -348,6 +361,58 @@ rc=$?
 set -e
 [ "$rc" -eq 2 ] || fail "unsafe project name exited $rc, want 2"
 [ ! -e "$marker" ] || fail "project name executed a command"
+
+# --- one stack, one checkout ---------------------------------------------
+
+# A running stack that mounts another checkout would test that tree's add-on.
+foreign=/elsewhere/addon-src/OpenCredits
+clear_logs
+rm -f "$argv_log"
+set +e
+out=$(STUB_MOUNT="$foreign" run test unit 2>&1)
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "test against another checkout's stack exited $rc, want 1"
+grep -q "$foreign" <<<"$out" || fail "refusal did not name the other checkout: $out"
+[ ! -e "$argv_log" ] || fail "test ran against another checkout's stack"
+
+STUB_MOUNT="$(cd "$repo" && pwd -P)/addon-src/OpenCredits" run test unit >/dev/null 2>&1 \
+  || fail "test refused this checkout's own stack"
+
+# `up` would remount a running stack away from its owner.
+rm -f "$tmp/up"
+set +e
+STUB_MOUNT="$foreign" run up >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "up over another checkout's stack exited $rc, want 1"
+[ ! -e "$tmp/up" ] || fail "up remounted another checkout's stack"
+OC_TAKE_STACK=1 STUB_MOUNT="$foreign" run up >/dev/null 2>&1 \
+  || fail "OC_TAKE_STACK=1 did not take the stack over"
+[ -e "$tmp/up" ] || fail "takeover did not run compose up"
+
+# The hook asks before running the PHP checks.
+STUB_MOUNT="$foreign" run owns-stack >/dev/null 2>&1 \
+  && fail "owns-stack claimed another checkout's stack"
+run owns-stack >/dev/null 2>&1 || fail "owns-stack failed with no running stack"
+
+# --- integration failure hints -------------------------------------------
+
+set +e
+out=$(STUB_PHPUNIT_RC=1 STUB_PHPUNIT_OUT='Tests: 2, Assertions: 1, Failures: 1.' \
+  run test integration 2>&1)
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "failing integration exited $rc, want 1"
+grep -q 'test seed' <<<"$out" && fail "assertion failure blamed the fixtures: $out"
+
+set +e
+out=$(STUB_PHPUNIT_RC=1 STUB_PHPUNIT_OUT='Tests: 2, Assertions: 1, Skipped: 1.' \
+  run test integration 2>&1)
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "skipping integration exited $rc, want 1"
+grep -q 'test seed' <<<"$out" || fail "skips lost the seed hint: $out"
 
 # Hook install/uninstall state machine, in the throwaway repo so the real
 # core.hooksPath is never touched.

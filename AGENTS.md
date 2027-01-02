@@ -49,14 +49,17 @@ PHPStan) inside the `web` container. Inside it the addon is
 
 ## Workflow
 
-- Start each issue from `origin/main` after `git fetch`: `git switch -c
+- Before reading code for a task: `git fetch`, then `git log --oneline
+  HEAD..origin/main`. Commits listed there mean the files on disk are stale.
+- Start each issue from `origin/main`: `git switch -c
   dev/<issue>-<slug> origin/main`. Never stack a new branch on another feature
   tip. If the session starts detached or already has commits, create the branch
   from `origin/main` and cherry-pick only this issue's commits
   (`git switch -c dev/<issue>-<slug> origin/main && git cherry-pick <sha>...`);
   a rebase would replay the inherited branch too.
 - One branch and PR per issue. If `dev/<issue>-<slug>` already exists on the
-  remote, continue on that branch instead of creating a second one.
+  remote, continue on that branch instead of creating a second one, after
+  bringing it up to date with `origin/main` (fast-forward or merge).
 - **Spec batches:** a dependent ticket is not started on an unmerged tip. Land
   the blocking ticket's PR (ask for review) before branching the ticket that
   needs it.
