@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OpenCredits\Credits\Tests\Integration;
 
+use OpenCredits\Credits\Job\Backfill;
 use OpenCredits\Credits\Service\BackfillRunner;
 use PHPUnit\Framework\TestCase;
 
@@ -60,7 +61,7 @@ class BackfillTest extends TestCase
             $this->markTestSkipped('No backfillable content for the post event.');
         }
 
-        $this->runner()->run([$this->eventId], 0, false);
+        $this->backfill([$this->eventId], 0, false);
 
         // Preview and run share the candidate query and the AwardScope tally,
         // so the promised user count must equal the paid distinct users.
@@ -77,7 +78,7 @@ class BackfillTest extends TestCase
             $this->markTestSkipped('No backfillable content for the post event.');
         }
 
-        $result = $this->runner()->run([$this->eventId], 0, false);
+        $result = $this->backfill([$this->eventId], 0, false);
         $this->assertSame('done', $result['verdict']);
 
         $rows = (int)$this->db->fetchOne(
@@ -96,7 +97,7 @@ class BackfillTest extends TestCase
 
         // Re-run: the completed marker means no new rows, and the event is
         // reported as skipped instead of silently paid again.
-        $again = $this->runner()->run([$this->eventId], 0, false);
+        $again = $this->backfill([$this->eventId], 0, false);
         $this->assertSame('done', $again['verdict']);
         $this->assertSame([$this->eventId], $again['skipped']);
         $this->assertSame(0, $again['awarded']);
@@ -113,7 +114,7 @@ class BackfillTest extends TestCase
             $this->markTestSkipped('No backfillable content for the post event.');
         }
 
-        $this->runner()->run([$this->eventId], 0, false);
+        $this->backfill([$this->eventId], 0, false);
         $rows = (int)$this->db->fetchOne(
             "SELECT COUNT(*) FROM xf_oc_transaction WHERE event_id = ? AND note = 'Historical backfill'",
             [$this->eventId]
@@ -121,7 +122,7 @@ class BackfillTest extends TestCase
 
         // A completed site-wide run already paid this member.
         $userId = (int)$this->db->fetchOne('SELECT user_id FROM xf_user ORDER BY user_id LIMIT 1');
-        $this->runner()->run([$this->eventId], $userId, false);
+        $this->backfill([$this->eventId], $userId, false);
         $again = (int)$this->db->fetchOne(
             "SELECT COUNT(*) FROM xf_oc_transaction WHERE event_id = ? AND note = 'Historical backfill'",
             [$this->eventId]
@@ -135,7 +136,7 @@ class BackfillTest extends TestCase
             $this->markTestSkipped('No backfillable content for the post event.');
         }
 
-        $this->runner()->run([$this->eventId], 0, false);
+        $this->backfill([$this->eventId], 0, false);
 
         $txns = \XF::finder('OpenCredits\Credits:Transaction')
             ->where('event_id', $this->eventId)
@@ -273,6 +274,159 @@ class BackfillTest extends TestCase
         }
     }
 
+    public function testResumedForcedRunPaysNoOneTwice(): void
+    {
+        if ($this->previewUserCount() === 0) {
+            $this->markTestSkipped('No backfillable content for the post event.');
+        }
+
+        $first = $this->backfill([$this->eventId], 0, false);
+        $this->assertGreaterThan(0, $first['awarded']);
+
+        // One user id per batch and no time budget: every step is one request
+        // of a run that is resumed over and over.
+        $started = $this->runner()->start([$this->eventId], 0, true);
+        $state = $started['state'];
+        $steps = 0;
+        do {
+            $result = $this->runner()->step($state, 0, 1);
+            $state = $result['state'];
+            $steps++;
+        } while (!$result['done']);
+
+        $this->assertGreaterThan(1, $steps);
+        $this->assertSame($first['awarded'], $state['awarded'], 'The forced run pays each member once.');
+        $this->assertSame(
+            $first['awarded'] * 2,
+            $this->backfillRowCount(),
+            'One row per member from each of the two runs, none from resuming.'
+        );
+    }
+
+    public function testContentCreatedAfterTheRunStartedIsNotCounted(): void
+    {
+        $post = $this->db->fetchRow(
+            'SELECT p.post_id, p.user_id, p.post_date FROM xf_post AS p'
+            . ' INNER JOIN xf_thread AS t ON t.thread_id = p.thread_id'
+            . " WHERE t.title = 'OC seed thread' AND p.position > 0 AND p.message_state = 'visible'"
+            . ' ORDER BY p.post_id LIMIT 1'
+        );
+        if (!$post) {
+            $this->markTestSkipped('Seeded reply missing: run ./scripts/dev.sh test seed.');
+        }
+
+        $this->backfill([$this->eventId], 0, false);
+        $before = $this->backfilledAmount((int)$post['user_id']);
+        $this->cleanup();
+
+        $state = $this->runner()->start([$this->eventId], 0, false)['state'];
+        $this->db->update('xf_post', ['post_date' => \XF::$time + 60], 'post_id = ?', [$post['post_id']]);
+        try {
+            while (!($result = $this->runner()->step($state, 0))['done']) {
+                $state = $result['state'];
+            }
+        } finally {
+            $this->db->update('xf_post', ['post_date' => $post['post_date']], 'post_id = ?', [$post['post_id']]);
+        }
+
+        $amount = (float)$this->db->fetchOne('SELECT amount FROM xf_oc_event WHERE event_id = ?', [$this->eventId]);
+        $this->assertEqualsWithDelta($before - $amount, $this->backfilledAmount((int)$post['user_id']), 0.0001);
+    }
+
+    public function testTheJobPaysTheRunAndSavesItsCounts(): void
+    {
+        if ($this->previewUserCount() === 0) {
+            $this->markTestSkipped('No backfillable content for the post event.');
+        }
+        $state = $this->runner()->start([$this->eventId], 0, false)['state'];
+
+        $this->runJobToEnd(Backfill::KEY, Backfill::class, $state);
+
+        $saved = \XF::app()->simpleCache()->getValue('OpenCredits/Credits', Backfill::KEY);
+        $this->assertGreaterThan(0, $saved['awarded']);
+        $this->assertSame($this->backfillRowCount(), $saved['awarded']);
+        $this->assertSame([], $saved['skipped']);
+    }
+
+    /** Drives a queued run through XenForo's job manager, as the progress page does. */
+    protected function runJobToEnd(string $key, string $jobClass, array $state): void
+    {
+        $jobs = \XF::app()->jobManager();
+        $jobs->enqueueUnique($key, $jobClass, ['state' => $state]);
+        $runs = 0;
+        while ($jobs->getUniqueJob($key) && $runs++ < 50) {
+            $jobs->runUnique($key, 8);
+        }
+        $this->assertEmpty($jobs->getUniqueJob($key), 'The job completes.');
+    }
+
+    public function testAHalfFinishedMarkerKeepsItsOriginalCutoff(): void
+    {
+        $post = $this->db->fetchRow(
+            'SELECT p.user_id, p.post_date FROM xf_post AS p'
+            . ' INNER JOIN xf_thread AS t ON t.thread_id = p.thread_id'
+            . " WHERE t.title = 'OC seed thread' AND p.position > 0 AND p.message_state = 'visible'"
+            . ' ORDER BY p.post_id LIMIT 1'
+        );
+        if (!$post) {
+            $this->markTestSkipped('Seeded reply missing: run ./scripts/dev.sh test seed.');
+        }
+        // A cancelled run (or one left by an older release) that started
+        // before this post existed.
+        $this->db->insert('xf_oc_backfill', [
+            'event_id' => $this->eventId,
+            'user_id' => (int)$post['user_id'],
+            'last_user_id' => 0,
+            'started_date' => (int)$post['post_date'],
+            'completed_date' => 0,
+        ]);
+        $older = (int)$this->db->fetchOne(
+            'SELECT COUNT(*) FROM xf_post WHERE user_id = ? AND post_date < ?',
+            [$post['user_id'], $post['post_date']]
+        );
+
+        $this->backfill([$this->eventId], (int)$post['user_id'], false);
+
+        $this->assertSame(0, $older, 'The seeded author has nothing older than the marker.');
+        $this->assertSame(0.0, $this->backfilledAmount((int)$post['user_id']));
+    }
+
+    /**
+     * A whole run in one go, as an admin who never closes the page sees it.
+     *
+     * @param int[] $eventIds
+     * @return array{verdict: string, awarded: int, skipped: int[]}
+     */
+    protected function backfill(array $eventIds, int $scopeUserId, bool $force): array
+    {
+        $started = $this->runner()->start($eventIds, $scopeUserId, $force);
+        $this->assertSame('ok', $started['verdict']);
+        $state = $started['state'];
+        do {
+            $result = $this->runner()->step($state, 60);
+            $state = $result['state'];
+        } while (!$result['done']);
+
+        return ['verdict' => 'done', 'awarded' => $state['awarded'], 'skipped' => $state['skipped']];
+    }
+
+    protected function backfillRowCount(): int
+    {
+        return (int)$this->db->fetchOne(
+            "SELECT COUNT(*) FROM xf_oc_transaction WHERE event_id = ? AND note = 'Historical backfill'",
+            [$this->eventId]
+        );
+    }
+
+    protected function backfilledAmount(int $userId): float
+    {
+        return (float)$this->db->fetchOne(
+            "SELECT COALESCE(SUM(amount), 0) FROM xf_oc_transaction WHERE event_id = ? AND user_id = ?"
+            . " AND note = 'Historical backfill'",
+            [$this->eventId, $userId]
+        );
+    }
+
     protected function runner(): BackfillRunner
     {
         return \XF::app()->service('OpenCredits\Credits:Transact')->backfillRunner();
@@ -286,9 +440,7 @@ class BackfillTest extends TestCase
     {
         $svc = \XF::app()->service('OpenCredits\Credits:Transact');
 
-        return new class($this->db, $svc->ledgerWrite(), static function (): int {
-            return 0;
-        }) extends BackfillRunner {
+        return new class($this->db, $svc->ledgerWrite()) extends BackfillRunner {
             public function batch(
                 array $event,
                 int $onlyUserId,

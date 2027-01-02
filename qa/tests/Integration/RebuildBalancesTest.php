@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OpenCredits\Credits\Tests\Integration;
 
+use OpenCredits\Credits\Job\Rebuild;
 use OpenCredits\Credits\Service\RequestCache;
 use OpenCredits\Credits\Service\Transact;
 
@@ -67,6 +68,35 @@ class RebuildBalancesTest extends IntegrationTestCase
         $this->assertEqualsWithDelta(10.0, $this->storedMirror($this->userIdA), 0.0001);
         $this->assertEqualsWithDelta(99.0, $this->storedBalance($this->userIdB), 0.0001, 'Outside the range stays untouched.');
         $this->assertEqualsWithDelta(99.0, $this->storedMirror($this->userIdB), 0.0001);
+    }
+
+    public function testTheJobRebuildsAndSavesTheRowCount(): void
+    {
+        $expected = $this->transact->rebuildAllBalancesFully();
+        $jobs = \XF::app()->jobManager();
+
+        $jobs->enqueueUnique(Rebuild::KEY, Rebuild::class, ['state' => $this->transact->rebuildStart()]);
+        $jobs->runUnique(Rebuild::KEY, 8);
+
+        $this->assertEmpty($jobs->getUniqueJob(Rebuild::KEY), 'A small forum finishes in one run.');
+        $saved = \XF::app()->simpleCache()->getValue('OpenCredits/Credits', Rebuild::KEY);
+        $this->assertSame(['rows' => $expected], $saved);
+    }
+
+    public function testRebuildStepResumesUntilEveryRangeIsDone(): void
+    {
+        $expected = $this->transact->rebuildAllBalancesFully();
+
+        $state = $this->transact->rebuildStart();
+        $steps = 0;
+        do {
+            $result = $this->transact->rebuildStep($state, 0, 1);
+            $state = $result['state'];
+            $steps++;
+        } while (!$result['done']);
+
+        $this->assertGreaterThan(1, $steps, 'A zero budget stops after one user-id range.');
+        $this->assertSame($expected, $state['rows'], 'Resumed steps rebuild the same rows as one full run.');
     }
 
     public function testFullRebuildRestoresEveryLiveMember(): void

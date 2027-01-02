@@ -703,13 +703,7 @@ class Transact extends AbstractService
      */
     public function backfillRunner(): BackfillRunner
     {
-        return new BackfillRunner(
-            $this->db(),
-            $this->ledgerWrite(),
-            function (): int {
-                return $this->rebuildAllBalancesFully();
-            }
-        );
+        return new BackfillRunner($this->db(), $this->ledgerWrite());
     }
 
     /**
@@ -952,5 +946,37 @@ class Transact extends AbstractService
             $next = $result['next'];
         } while ($next !== null);
         return $rows;
+    }
+
+    /**
+     * @return array{next: int, rows: int} State for a new resumable rebuild.
+     */
+    public function rebuildStart(): array
+    {
+        return ['next' => 0, 'rows' => 0];
+    }
+
+    /**
+     * Rebuild ranges until finished or out of time, always at least one. Each
+     * committed range goes to $onBatch so the caller can keep the row count
+     * even if a later range dies.
+     *
+     * @param array{next: int, rows: int} $state From rebuildStart() or the previous step.
+     * @return array{done: bool, state: array{next: int, rows: int}}
+     */
+    public function rebuildStep(array $state, float $maxRunTime, int $batchSize = 5000, ?callable $onBatch = null): array
+    {
+        $started = microtime(true);
+        do {
+            $result = $this->rebuildAllBalances($state['next'], $batchSize);
+            $state['rows'] += $result['rows'];
+            $done = $result['next'] === null;
+            $state['next'] = $result['next'] ?? $state['next'];
+            if ($onBatch) {
+                $onBatch($state);
+            }
+        } while (!$done && microtime(true) - $started < $maxRunTime);
+
+        return ['done' => $done, 'state' => $state];
     }
 }

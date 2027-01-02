@@ -2,6 +2,13 @@
 
 <div class="block">
 	<div class="block-container">
+		<xf:if is="$lastRun AND !$ran">
+			<div class="block-body">
+				<div class="block-row block-row--separated">
+					{{ phrase('ocadm_last_run') }} {{ phrase('ocadm_rebuilt_x', {'count': $rows|number}) }}
+				</div>
+			</div>
+		</xf:if>
 		<xf:if is="$ran">
 			<div class="block-body">
 				<div class="block-row block-row--separated">

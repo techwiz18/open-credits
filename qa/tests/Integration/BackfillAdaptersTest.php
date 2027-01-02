@@ -5,15 +5,15 @@ declare(strict_types=1);
 namespace OpenCredits\Credits\Tests\Integration;
 
 use OpenCredits\Credits\Admin\Controller\Tools;
+use OpenCredits\Credits\Job\Backfill;
 use OpenCredits\Credits\Service\BackfillRunner;
 use PHPUnit\Framework\TestCase;
 
 /**
  * #24: the admin backfill action is a thin adapter around BackfillRunner.
- * These tests pin the only things the adapter owns: the parsed input and
- * batch budget it passes, and how each runner verdict maps to a reply or a
- * policy error. A verdict or budget change must fail here instead of
- * silently dropping selected events or hiding a pause.
+ * These tests pin the only things the adapter owns: the parsed input it
+ * passes, how each runner verdict maps to a job or a policy error, the
+ * one-unfinished-run rule, and the result page.
  */
 class BackfillAdaptersTest extends TestCase
 {
@@ -25,43 +25,75 @@ class BackfillAdaptersTest extends TestCase
         if (!class_exists('XF', false) || !\XF::app()) {
             $this->markTestSkipped('Set OC_XF_ROOT to a licensed XenForo install to run integration tests.');
         }
+        $this->dropRun();
     }
 
     protected function tearDown(): void
     {
+        if (class_exists('XF', false) && \XF::app()) {
+            $this->dropRun();
+        }
         if ($this->toolsExtensionAdded && class_exists('XF', false) && \XF::app()) {
             \XF::app()->extension()->removeClassExtensions(\XF::getClassForAlias(Tools::class));
         }
         $this->toolsExtensionAdded = false;
     }
 
-    public function testAdminPassesParsedInputAndTheBatchBudget(): void
+    public function testAdminPassesParsedInputAndQueuesTheRun(): void
     {
         $runner = new BackfillRunnerStub();
-        $runner->result = ['verdict' => 'done', 'awarded' => 3, 'skipped' => [9]];
 
-        $params = $this->adminController($runner, [
+        $reply = $this->adminController($runner, [
             'event_ids' => [4, '7'],
             'username' => '',
             'force' => 0,
-        ])->actionBackfillSave()->getParams();
+        ])->actionBackfillSave();
 
         $this->assertSame(
-            [[[4, 7], 0, false, 5000]],
+            [[[4, 7], 0, false]],
             $runner->calls,
-            'The action passes uint event ids, an unscoped run, no force, and the 5000-row batch budget.'
+            'The action passes uint event ids, an unscoped run and no force.'
         );
-        $this->assertTrue($params['ran'], 'A done verdict renders the result block.');
-        $this->assertSame(3, $params['awarded'], 'The awarded count comes from the runner.');
-        $this->assertSame([9], $params['skipped'], 'The skipped ids come from the runner.');
+        $this->assertInstanceOf(\XF\Mvc\Reply\Redirect::class, $reply);
+        $this->assertStringContainsString('run-job', $reply->getUrl(), 'The admin is sent to the progress page.');
 
-        $output = $this->renderBackfill($params);
-        $this->assertStringContainsString('3', $output, 'The template renders the awarded count.');
-        $this->assertStringContainsString(
-            $this->renderedPhrase('ocadm_back_to_tools'),
-            $output,
-            'A finished run replaces the form with the back link.'
-        );
+        $job = \XF::app()->jobManager()->getUniqueJob(Backfill::KEY);
+        $this->assertNotEmpty($job, 'The run is queued.');
+        $this->assertSame(1, (int)$job['manual_execute'], 'Closing the page leaves it for an admin to resume.');
+        $this->assertSame($runner->state, unserialize($job['execute_data'])['state']);
+    }
+
+    public function testASecondRunIsRefusedUntilTheFirstIsCancelled(): void
+    {
+        $runner = new BackfillRunnerStub();
+        $input = ['event_ids' => [2], 'force' => 1];
+        $this->adminController($runner, $input)->actionBackfillSave();
+        $queued = \XF::app()->jobManager()->getUniqueJob(Backfill::KEY);
+
+        $reply = $this->adminController($runner, $input)->actionBackfillSave();
+
+        $this->assertCount(1, $runner->calls, 'A refused run never resets the first run\'s markers.');
+        $this->assertSame($queued, \XF::app()->jobManager()->getUniqueJob(Backfill::KEY));
+        $this->assertSame('oc_tools_pending', $reply->getTemplateName());
+        $output = $this->render('oc_tools_pending', $reply->getParams());
+        $this->assertStringContainsString($this->renderedPhrase('ocadm_run_resume'), $output);
+        $this->assertStringContainsString($this->renderedPhrase('ocadm_run_cancel'), $output);
+
+        $this->adminController($runner, ['tool' => 'backfill'])->actionCancelRun();
+
+        $this->assertEmpty(\XF::app()->jobManager()->getUniqueJob(Backfill::KEY));
+    }
+
+    public function testTheResultPageShowsTheSavedCounts(): void
+    {
+        \XF::app()->simpleCache()->setValue('OpenCredits/Credits', Backfill::KEY, ['awarded' => 4321, 'skipped' => [9]]);
+
+        $params = $this->adminController(new BackfillRunnerStub(), ['finished' => 1])->actionBackfill()->getParams();
+
+        $this->assertTrue($params['ran']);
+        $output = $this->render('oc_tools_backfill', $params);
+        $this->assertStringContainsString('4,321', $output);
+        $this->assertStringContainsString($this->renderedPhrase('ocadm_back_to_tools'), $output);
     }
 
     public function testAdminResolvesTheMemberScope(): void
@@ -80,25 +112,23 @@ class BackfillAdaptersTest extends TestCase
         ])->actionBackfillSave();
 
         $this->assertSame(
-            [[[2], (int)$user->user_id, true, 5000]],
+            [[[2], (int)$user->user_id, true]],
             $runner->calls,
             'A username resolves to a member scope and the force box is passed through.'
         );
     }
 
-    public function testAdminMapsEveryVerdict(): void
+    public function testAdminMapsEveryRefusal(): void
     {
         $cases = [
             'no_events' => 'Select at least one event to backfill.',
             'no_eligible_events' => 'No eligible events selected. Only active post/thread events can be backfilled.',
             'inactive_currencies' => 'No eligible events selected. The chosen events use inactive currencies.',
-            'incomplete' => 'Backfill paused part-way. Completed batches are kept — re-run to resume.',
-            'rebuild_failed' => 'Backfill rows were written, but the balance rebuild failed.',
         ];
 
         foreach ($cases as $verdict => $message) {
             $runner = new BackfillRunnerStub();
-            $runner->result = ['verdict' => $verdict, 'awarded' => 0, 'skipped' => []];
+            $runner->verdict = $verdict;
 
             $reply = $this->adminController($runner, ['event_ids' => [2]])->actionBackfillSave();
 
@@ -112,6 +142,7 @@ class BackfillAdaptersTest extends TestCase
                 (string)$reply->getErrors()[0],
                 "The $verdict verdict keeps its operator-facing message."
             );
+            $this->assertEmpty(\XF::app()->jobManager()->getUniqueJob(Backfill::KEY), 'Nothing is queued.');
         }
     }
 
@@ -152,23 +183,33 @@ class BackfillAdaptersTest extends TestCase
         return new BackfillToolsAdapterSpy(\XF::app(), $request, $runner);
     }
 
+    protected function dropRun(): void
+    {
+        $jobs = \XF::app()->jobManager();
+        $job = $jobs->getUniqueJob(Backfill::KEY);
+        if ($job) {
+            $jobs->cancelAndDequeueJob($job);
+        }
+        \XF::app()->simpleCache()->deleteValue('OpenCredits/Credits', Backfill::KEY);
+    }
+
     /**
      * Renders the tracked admin template source directly, so a stale
      * compiled template cannot hide a template regression.
      *
      * @param array<string, mixed> $params
      */
-    protected function renderBackfill(array $params): string
+    protected function render(string $name, array $params): string
     {
         $addonRoot = getenv('OC_ADDON_SRC') ?: __DIR__ . '/../../../addon-src/OpenCredits/Credits';
-        $template = $addonRoot . '/_output/templates/admin/oc_tools_backfill.html';
+        $template = $addonRoot . '/_output/templates/admin/' . $name . '.html';
         if (!is_file($template)) {
-            $template = \XF::getAddOnDirectory() . '/OpenCredits/Credits/_output/templates/admin/oc_tools_backfill.html';
+            $template = \XF::getAddOnDirectory() . '/OpenCredits/Credits/_output/templates/admin/' . $name . '.html';
         }
 
         $source = file_get_contents($template);
         if ($source === false) {
-            $this->fail('Could not read the tracked backfill template source.');
+            $this->fail("Could not read the tracked $name template source.");
         }
 
         $compiled = \XF::app()->templateCompiler()->compile($source, \XF::app()->language());
@@ -198,21 +239,23 @@ class BackfillAdaptersTest extends TestCase
  */
 class BackfillRunnerStub extends BackfillRunner
 {
-    /** @var array<int, array{0: int[], 1: int, 2: bool, 3: int}> */
+    /** @var array<int, array{0: int[], 1: int, 2: bool}> */
     public array $calls = [];
 
-    /** @var array{verdict: string, awarded: int, skipped: int[]} */
-    public array $result = ['verdict' => 'done', 'awarded' => 0, 'skipped' => []];
+    public string $verdict = 'ok';
+
+    /** @var array<string, mixed> */
+    public array $state = ['events' => [], 'awarded' => 0, 'skipped' => []];
 
     public function __construct()
     {
     }
 
-    public function run(array $eventIds, int $scopeUserId, bool $force, int $batchSize = 5000): array
+    public function start(array $eventIds, int $scopeUserId, bool $force): array
     {
-        $this->calls[] = [$eventIds, $scopeUserId, $force, $batchSize];
+        $this->calls[] = [$eventIds, $scopeUserId, $force];
 
-        return $this->result;
+        return ['verdict' => $this->verdict, 'state' => $this->verdict === 'ok' ? $this->state : []];
     }
 
     public function preview(): array

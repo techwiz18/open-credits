@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace OpenCredits\Credits\Admin\Controller;
 
+use OpenCredits\Credits\Job\Backfill;
+use OpenCredits\Credits\Job\Prune;
+use OpenCredits\Credits\Job\Rebuild;
 use OpenCredits\Credits\Service\BackfillRunner;
 use OpenCredits\Credits\Service\DemurrageRunner;
 use OpenCredits\Credits\Service\HistoryPrune;
@@ -13,6 +16,13 @@ use XF\Mvc\ParameterBag;
 
 class Tools extends AbstractController
 {
+    /** Resumable tools: the job that runs each one and its admin page. */
+    private const RUNS = [
+        'rebuild' => [Rebuild::class, 'oc-tools/rebuild-form'],
+        'backfill' => [Backfill::class, 'oc-tools/backfill'],
+        'prune' => [Prune::class, 'oc-tools/prune'],
+    ];
+
     protected function preDispatchController($action, ParameterBag $params)
     {
         $this->assertAdminPermission('ocCredits');
@@ -58,10 +68,16 @@ class Tools extends AbstractController
 
     public function actionRebuildForm(): \XF\Mvc\Reply\AbstractReply
     {
+        $result = $this->lastResult(Rebuild::KEY);
+
         return $this->view(
             'OpenCredits\Credits:Tools\Rebuild',
             'oc_tools_rebuild',
-            ['ran' => false, 'rows' => 0]
+            [
+                'ran' => $this->finished($result),
+                'lastRun' => (bool)$result,
+                'rows' => $result['rows'] ?? 0,
+            ]
         );
     }
 
@@ -71,30 +87,25 @@ class Tools extends AbstractController
 
         /** @var Transact $svc */
         $svc = $this->service('OpenCredits\Credits:Transact');
-        try {
-            $rows = $svc->rebuildAllBalancesFully();
-        } catch (\Throwable $e) {
-            \XF::logException($e, false, 'OpenCredits rebuild failed: ');
-            return $this->error('Balance rebuild failed due to a server error. Please try again.');
-        }
 
-        return $this->view(
-            'OpenCredits\Credits:Tools\Rebuild',
-            'oc_tools_rebuild',
-            ['ran' => true, 'rows' => $rows]
-        );
+        return $this->pendingRun('rebuild')
+            ?? $this->queueRun('rebuild', ['state' => $svc->rebuildStart()]);
     }
 
     public function actionBackfill(): \XF\Mvc\Reply\AbstractReply
     {
+        $result = $this->lastResult(Backfill::KEY);
+        $ran = $this->finished($result);
+
         return $this->view(
             'OpenCredits\Credits:Tools\Backfill',
             'oc_tools_backfill',
             [
-                'ran' => false,
-                'awarded' => 0,
-                'skipped' => [],
-                'preview' => $this->backfillRunner()->preview(),
+                'ran' => $ran,
+                'lastRun' => (bool)$result,
+                'awarded' => $result['awarded'] ?? 0,
+                'skipped' => $result['skipped'] ?? [],
+                'preview' => $ran ? [] : $this->backfillRunner()->preview(),
             ]
         );
     }
@@ -116,34 +127,24 @@ class Tools extends AbstractController
             $scopeUserId = (int)$target->user_id;
         }
 
-        $result = $this->backfillRunner()->run($eventIds, $scopeUserId, $force, 5000);
+        // Before start(): it resets markers, which would rewind a waiting run.
+        $pending = $this->pendingRun('backfill');
+        if ($pending) {
+            return $pending;
+        }
 
-        switch ($result['verdict']) {
+        $started = $this->backfillRunner()->start($eventIds, $scopeUserId, $force);
+
+        switch ($started['verdict']) {
             case 'no_events':
                 return $this->error('Select at least one event to backfill.');
             case 'no_eligible_events':
                 return $this->error('No eligible events selected. Only active post/thread events can be backfilled.');
             case 'inactive_currencies':
                 return $this->error('No eligible events selected. The chosen events use inactive currencies.');
-            case 'incomplete':
-                return $this->error('Backfill paused part-way. Completed batches are kept — re-run to resume.');
-            case 'rebuild_failed':
-                return $this->error(
-                    'Backfill rows were written, but the balance rebuild failed. '
-                    . 'Run AdminCP → Credits → Tools → Rebuild balances to finish.'
-                );
         }
 
-        return $this->view(
-            'OpenCredits\Credits:Tools\Backfill',
-            'oc_tools_backfill',
-            [
-                'ran' => true,
-                'awarded' => $result['awarded'],
-                'skipped' => $result['skipped'],
-                'preview' => [],
-            ]
-        );
+        return $this->queueRun('backfill', ['state' => $started['state']]);
     }
 
     protected function backfillRunner(): BackfillRunner
@@ -307,15 +308,19 @@ class Tools extends AbstractController
     {
         $retention = (int)$this->app()->options()->ocHistoryRetentionDays;
         $days = $retention > 0 ? $retention : 365;
+        $result = $this->lastResult(Prune::KEY);
+        $ran = $this->finished($result);
+
         return $this->view(
             'OpenCredits\Credits:Tools\Prune',
             'oc_tools_prune',
             [
-                'ran' => false,
+                'ran' => $ran,
+                'lastRun' => (bool)$result,
                 'days' => $days,
-                'snapshots' => 0,
-                'deleted' => 0,
-                'preview' => $this->historyPrune()->preview($days),
+                'snapshots' => $result['snapshots'] ?? 0,
+                'deleted' => $result['deleted'] ?? 0,
+                'preview' => $ran ? [] : $this->historyPrune()->preview($days),
             ]
         );
     }
@@ -329,36 +334,82 @@ class Tools extends AbstractController
             return $this->error('Enter at least 1 day.');
         }
 
-        /** @var Transact $svc */
-        $svc = $this->service('OpenCredits\Credits:Transact');
-        try {
-            $result = $svc->historyPrune()->run($days, 5000);
-        } catch (\Throwable $e) {
-            \XF::logException($e, false, 'OpenCredits prune failed: ');
-            return $this->error('Pruning failed due to a server error. Completed batches are kept — fix the cause and re-run.');
+        return $this->pendingRun('prune')
+            ?? $this->queueRun('prune', ['state' => $this->historyPrune()->start($days), 'days' => $days]);
+    }
+
+    public function actionCancelRun(): \XF\Mvc\Reply\AbstractReply
+    {
+        $this->assertPostOnly();
+
+        $run = self::RUNS[$this->filter('tool', 'str')] ?? null;
+        if (!$run) {
+            return $this->notFound();
+        }
+        [$job, $page] = $run;
+        // Committed batches stay; only the remaining work is dropped.
+        $jobs = $this->app()->jobManager();
+        $queued = $jobs->getUniqueJob($job::KEY);
+        if ($queued) {
+            $jobs->cancelAndDequeueJob($queued);
         }
 
-        // Unlock rows the per-post listener missed (bulk-deleted threads) are
-        // the charge module's cleanup; ledger rows stay as financial history.
-        // The prune already committed, so a cleanup failure must not replace
-        // the result page with a 500.
-        try {
-            $svc->contentCharge()->purgeOrphans();
-        } catch (\Throwable $e) {
-            \XF::logException($e, false, 'OpenCredits prune orphan purge failed: ');
+        return $this->redirect($this->buildLink($page));
+    }
+
+    /** The refusal offering resume or cancel, when a run is still unfinished. */
+    protected function pendingRun(string $tool): ?\XF\Mvc\Reply\AbstractReply
+    {
+        [$job] = self::RUNS[$tool];
+        if (!$this->app()->jobManager()->getUniqueJob($job::KEY)) {
+            return null;
         }
 
         return $this->view(
-            'OpenCredits\Credits:Tools\Prune',
-            'oc_tools_prune',
-            [
-                'ran' => true,
-                'days' => $days,
-                'snapshots' => $result['snapshots'],
-                'deleted' => $result['deleted'],
-                'preview' => [],
-            ]
+            'OpenCredits\Credits:Tools\Pending',
+            'oc_tools_pending',
+            ['tool' => $tool, 'resumeLink' => $this->runLink($tool)]
         );
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    protected function queueRun(string $tool, array $data): \XF\Mvc\Reply\AbstractReply
+    {
+        [$job] = self::RUNS[$tool];
+        // A cancelled run must not show the previous run's counts.
+        $this->app()->simpleCache()->deleteValue('OpenCredits/Credits', $job::KEY);
+        $this->app()->jobManager()->enqueueUnique($job::KEY, $job, $data);
+
+        return $this->redirect($this->runLink($tool));
+    }
+
+    /** XenForo's progress page, returning to the tool's result page. */
+    protected function runLink(string $tool): string
+    {
+        [$job, $page] = self::RUNS[$tool];
+
+        return $this->buildLink('tools/run-job', null, [
+            'only' => $job::KEY,
+            '_xfRedirect' => $this->buildLink($page, null, ['finished' => 1]),
+        ]);
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    protected function lastResult(string $key): ?array
+    {
+        return $this->app()->simpleCache()->getValue('OpenCredits/Credits', $key);
+    }
+
+    /**
+     * @param array<string, mixed>|null $result
+     */
+    protected function finished(?array $result): bool
+    {
+        return $result !== null && $this->filter('finished', 'bool');
     }
 
     protected function historyPrune(): HistoryPrune

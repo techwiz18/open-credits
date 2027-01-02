@@ -23,8 +23,8 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Service/AccountStanding.php` | **The one account-standing rule**: four verdicts (earn, receive, send, unlock) over one state table, pure so every money path reads the same decision |
 | `Service/WalletView.php` | **The one wallet view**: viewable currencies, selection order (requested → primary → lowest id), the viewer's balance, show flags, pager/switch/form URLs, amount step, and wallet-vs-member-tab mode. The controller, `XF/Entity/User` getters, the widget and both wallet templates read it |
 | `Service/DemurrageRunner.php` | Demurrage pass lifecycle behind `run(batchSize, force, budget) → busy / done / resume`; owns the burn math (`burn()`) and the "pass can run" verdict, so preview and the pass share one formula; burns and orphan purges go through the `LedgerWrite` module supplied by `Transact` |
-| `Service/BackfillRunner.php` | Historical-backfill lifecycle behind `preview()` and `run(eventIds, scope, force, batchSize) → done / incomplete / rebuild_failed / no_events / no_eligible_events / inactive_currencies`; owns the candidate query, the `AwardScope` tally, the batch loop, the resume/completion marker, and the post-run rebuild, so preview and the run share one query; ledger rows go through the `LedgerWrite` module supplied by `Transact` |
-| `Service/HistoryPrune.php` | **The one history-prune module**: `preview()` and `run()` over one `deletable()` predicate and one current-day cutoff; batches per-member snapshots; `Transact::pruneHistory()` and the admin Tools preview/save both go through it |
+| `Service/BackfillRunner.php` | Historical-backfill lifecycle behind `preview()`, `start(eventIds, scope, force) → ok / no_events / no_eligible_events / inactive_currencies` (resets markers) and `step(state, maxRunTime, batchSize, onBatch) → done or resume`; owns the candidate query, the content cutoff (only content created before the run, or the half-finished marker it resumes, started), the `AwardScope` tally, the batch loop and the resume/completion marker, so preview and the run share one query; ledger rows go through the `LedgerWrite` module supplied by `Transact` |
+| `Service/HistoryPrune.php` | **The one history-prune module**: `preview()`, `start(days)` (fixes the cutoff) and `step(state, maxRunTime, batchSize, onBatch) → done or resume` over one `deletable()` predicate and one current-day cutoff; batches per-member snapshots; `Transact::pruneHistory()` (one batch) and the admin Tools preview/run both go through it |
 | `Service/ContentCharge.php` | `[charge]` premium-content module: the one access verdict (built on `ChargeAccess`), the **charge quote** and `unlock()` that render and the unlock POST act on, parser-based post price (highest valid block), idempotent per-(content, member, currency) purchase (charge row plus one two-leg `LedgerWrite` movement), paid/unlock-count reads, orphan unlock-row purge, and the per-request prior-purchase memo |
 | `Service/ChargeAccess.php` | **The one charge-access verdict table**: `denied` → `author` → `staff` → `bypass` → `paid` → `locked`, pure so render and unlock share one answer |
 | `Service/ChargeRedactor.php` | **The one way charged text is removed** from a message, on XenForo's parser tree |
@@ -36,6 +36,7 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Widget/TopHolders.php` | "Top credit holders" leaderboard widget (top N by balance, one currency, `ocView`-gated); keeps only its guest gate — currency visibility/selection comes from `WalletView`. Lists strict `valid` accounts only — a display choice, not account standing |
 | `Cli/Command/Rebuild.php` | `oc-credits:rebuild` CLI (calls the service) |
 | `Cli/Command/Demurrage.php` | `oc-credits:demurrage` CLI (`--preview` or run now; calls the runner) |
+| `Job/ToolRun.php`, `Job/Backfill.php`, `Job/Prune.php`, `Job/Rebuild.php` | Manual unique jobs behind the three resumable Tools runs: thin callers of a module's time-limited step that save the finished run's counts in the simple cache (`OpenCredits/Credits`, keyed by the job's `KEY`) |
 | `Cron/DailyLogin.php` | Stub (daily_login is awarded via `visitor_setup`, not cron) |
 | `Cron/Demurrage.php` | Demurrage cron (every 15 min); 10s budget per tick through `Service/DemurrageRunner`, resumable |
 | `_output/` | Dev-output JSON/HTML/TXT synced into XF on install/upgrade |
@@ -178,7 +179,7 @@ change fires the `oc_credits_adjust` code event with
   its rows and resume marker atomically, so a timeout resumes without
   double-paying. The admin action, preview, and state rows all belong to
   `Service/BackfillRunner`; the controller only parses the form and maps its
-  verdict. Site-wide runs also exclude already per-member-backfilled
+  verdict and queues the job. Site-wide runs also exclude already per-member-backfilled
   users; `max_per_day` counts per (event, currency) excluding backfill rows and
   is best-effort under concurrency; no per-day guard races the daily award
   thanks to the user-row lock.
@@ -258,11 +259,12 @@ change fires the `oc_credits_adjust` code event with
 * Earnings require a participable account: banned, rejected, and disabled
   members earn nothing from any trigger (checked on the locked member row in
   the shared award write, mirroring the register path).
-* Tools (`oc-tools` admin route): rebuild (sync service call + result view),
-  one-shot/resumable historical backfill (lump sums per member per post/thread
-  event, scoped by the event's forum/group restrictions, completion keyed on
-  `event_id`, then rebuild; the page and save are adapters around
-  `Service/BackfillRunner`), prune (batched snapshots, current day protected),
+* Tools (`oc-tools` admin route): rebuild, historical backfill (lump sums per
+  member per post/thread event, scoped by the event's forum/group restrictions,
+  completion keyed on `event_id`) and prune (batched snapshots, current day
+  protected) run as resumable manual jobs on XenForo's progress page; each
+  allows one unfinished run, and a second attempt offers resume or cancel
+  (cancelling keeps committed batches). Also
   adjust (grant/remove a member's credits), and demurrage (preview + run-now
   with a 25s budget and resume/busy states; the `ocDemurrage` cron ticks every
   15 minutes with a 10s budget and applies the configured rate once per
@@ -360,7 +362,7 @@ change fires the `oc_credits_adjust` code event with
   price/unlock-count state and the one `ContentCharge` instance. Production
   writes call `invalidate()` from `LedgerWrite::commit()`/`purgeBalance()`/
   `rebuildBalances()`, the `Transact` adjust/redeem/rebuild post-commit paths,
-  `HistoryPrune::run()`, and the admin currency switch, so a new write path
+  `HistoryPrune::prune()`, and the admin currency switch, so a new write path
   cannot serve a stale read. `Listener::visitorSetup()`
   calls `RequestCache::reset()` at the request boundary; tests call it between
   cases. There is no per-section clear method left to call. `ContentCharge` keeps

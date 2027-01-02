@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OpenCredits\Credits\Tests\Integration;
 
+use OpenCredits\Credits\Job\Prune;
 use OpenCredits\Credits\Service\HistoryPrune;
 use OpenCredits\Credits\Service\Transact;
 
@@ -76,6 +77,21 @@ class PruneHistoryTest extends IntegrationTestCase
         $this->removeThrowawayUser();
         $this->userId = 0;
         $this->transact->rebuildAllBalancesFully();
+    }
+
+    public function testTheJobPrunesAndSavesItsCounts(): void
+    {
+        $this->seed('octest_seed', 5.00, 1);
+        $jobs = \XF::app()->jobManager();
+        // A window this old touches only the synthetic row.
+        $days = (int)floor((\XF::$time - 100) / 86400);
+
+        $jobs->enqueueUnique(Prune::KEY, Prune::class, ['state' => $this->prune->start($days), 'days' => $days]);
+        $jobs->runUnique(Prune::KEY, 8);
+
+        $this->assertEmpty($jobs->getUniqueJob(Prune::KEY));
+        $saved = \XF::app()->simpleCache()->getValue('OpenCredits/Credits', Prune::KEY);
+        $this->assertSame(['days' => $days, 'snapshots' => 1, 'deleted' => 1], $saved);
     }
 
     public function testPrunePreservesBalanceThroughRebuild(): void

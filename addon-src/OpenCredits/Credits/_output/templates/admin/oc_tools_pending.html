@@ -1,0 +1,18 @@
+<xf:title>{{ phrase('ocadm_tools_title') }}</xf:title>
+
+<div class="block">
+	<div class="block-container">
+		<div class="block-body">
+			<div class="block-row block-row--separated">
+				{{ phrase('ocadm_run_pending') }}
+			</div>
+		</div>
+		<xf:form action="{{ link('oc-tools/cancel-run') }}" ajax="true">
+			<xf:hiddenval name="tool" value="{$tool}" />
+			<div class="block-footer">
+				<a href="{$resumeLink}" class="button button--primary">{{ phrase('ocadm_run_resume') }}</a>
+				<xf:button type="submit">{{ phrase('ocadm_run_cancel') }}</xf:button>
+			</div>
+		</xf:form>
+	</div>
+</div>

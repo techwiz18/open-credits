@@ -4,7 +4,8 @@ namespace OpenCredits\Credits\Service;
 
 /**
  * Owns history pruning: the deletable-row predicate, the current-day cutoff,
- * the per-member batched snapshot loop, and the preview. Preview and run read
+ * the per-member batched snapshot loop, the time-limited run step, and the
+ * preview. Preview and run read
  * the one predicate and the one cutoff, so the admin page cannot promise to
  * delete rows the run refuses to touch.
  *
@@ -46,7 +47,7 @@ class HistoryPrune
     }
 
     /**
-     * What run() would delete for a retention window: rows per currency.
+     * What a run would delete for a retention window: rows per currency.
      * Bounded to member rows (`user_id > 0`) like prune(), so the preview can
      * never count a row the run will not touch.
      *
@@ -77,27 +78,42 @@ class HistoryPrune
     }
 
     /**
-     * Prune every batch for a retention window.
+     * State for a new run. The cutoff is fixed here, so a run resumed days
+     * later still deletes only what was due when it started.
      *
-     * @return array{snapshots: int, deleted: int}
+     * @return array{cutoff: int, next: int, snapshots: int, deleted: int}
      */
-    public function run(int $days, int $batchSize = 5000): array
+    public function start(int $days): array
     {
-        $cutoff = $this->cutoff($days);
-        $snapshots = 0;
-        $deleted = 0;
-        if ($cutoff <= 0) {
-            return ['snapshots' => 0, 'deleted' => 0];
-        }
-        $next = 0;
-        do {
-            $result = $this->prune($cutoff, $next, $batchSize);
-            $snapshots += $result['snapshots'];
-            $deleted += $result['deleted'];
-            $next = $result['next'];
-        } while ($next !== null);
+        return ['cutoff' => $this->cutoff($days), 'next' => 0, 'snapshots' => 0, 'deleted' => 0];
+    }
 
-        return ['snapshots' => $snapshots, 'deleted' => $deleted];
+    /**
+     * Prune batches until finished or out of time, always at least one. Each
+     * committed batch goes to $onBatch so the caller can keep the counts even
+     * if a later batch dies.
+     *
+     * @param array{cutoff: int, next: int, snapshots: int, deleted: int} $state
+     * @return array{done: bool, state: array{cutoff: int, next: int, snapshots: int, deleted: int}}
+     */
+    public function step(array $state, float $maxRunTime, int $batchSize = 5000, ?callable $onBatch = null): array
+    {
+        if ($state['cutoff'] <= 0) {
+            return ['done' => true, 'state' => $state];
+        }
+        $started = microtime(true);
+        do {
+            $result = $this->prune($state['cutoff'], $state['next'], $batchSize);
+            $state['snapshots'] += $result['snapshots'];
+            $state['deleted'] += $result['deleted'];
+            $done = $result['next'] === null;
+            $state['next'] = $result['next'] ?? $state['next'];
+            if ($onBatch) {
+                $onBatch($state);
+            }
+        } while (!$done && microtime(true) - $started < $maxRunTime);
+
+        return ['done' => $done, 'state' => $state];
     }
 
     /**
