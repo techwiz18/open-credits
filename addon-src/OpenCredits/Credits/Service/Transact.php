@@ -537,7 +537,6 @@ class Transact extends AbstractService
 
     /**
      * Number of members who have unlocked a content item at a given price.
-     * Intended for the author-facing stats line.
      */
     public function unlockCountFor(string $contentType, int $contentId, int $currencyId, float $amount): int
     {

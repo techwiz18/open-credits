@@ -90,8 +90,7 @@ price they paid). Pass `0` for the currency to ignore it.
 $count = $credits->unlockCountFor(string $contentType, int $contentId, int $currencyId, float $amount): int
 ```
 
-Number of members who have unlocked the content at that price. Used by the
-`[charge]` BBCode's author-only stats line.
+Number of members who have unlocked the content at that price.
 
 ```php
 $result = $credits->rebuildAllBalances(int $startAfterUserId = 0, int $batchSize = 0): array

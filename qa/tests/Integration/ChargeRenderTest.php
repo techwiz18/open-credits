@@ -203,6 +203,40 @@ class ChargeRenderTest extends IntegrationTestCase
         $this->assertStringContainsString('member unlocked this content', $html);
     }
 
+    public function testAuthorStatsSumWhatEachBuyerPaidAtAnyPrice(): void
+    {
+        if ($this->member2Id <= 0) {
+            $this->markTestSkipped('Need a second regular member. Run ./scripts/dev.sh test seed.');
+        }
+        $this->seedCharge($this->memberId, 3.00);
+        $this->seedCharge($this->member2Id, 5.00);
+        // A sale in another currency is neither counted nor summed.
+        $this->seedCharge($this->adminId, 100.00, $this->currencyId + 1000);
+
+        $html = $this->render($this->authorId);
+
+        $this->assertStringContainsString('2 members unlocked this content', $html);
+        $this->assertStringContainsString($this->earnedLine(8.00), $html);
+    }
+
+    public function testAuthorStatsSurviveAPriceChangeWithNoNewSales(): void
+    {
+        $this->seedCharge($this->memberId, 3.00);
+
+        $html = $this->render($this->authorId, '[charge=9]RENDER_SECRET[/charge]');
+
+        $this->assertStringContainsString('1 member unlocked this content', $html);
+        $this->assertStringContainsString($this->earnedLine(3.00), $html);
+    }
+
+    public function testAuthorWithNoUnlocksSeesNoStatsLine(): void
+    {
+        $html = $this->render($this->authorId);
+
+        $this->assertStringContainsString('RENDER_SECRET', $html);
+        $this->assertStringNotContainsString('unlocked this content', $html);
+    }
+
     public function testAdminBypassesWithoutPaying(): void
     {
         $html = $this->render($this->adminId);
@@ -489,14 +523,20 @@ class ChargeRenderTest extends IntegrationTestCase
         return $controller->actionUnlock(new \XF\Mvc\ParameterBag([]));
     }
 
-    protected function seedCharge(int $userId, float $amount): void
+    protected function earnedLine(float $total): string
+    {
+        $currency = \XF::app()->em()->find('OpenCredits\Credits:Currency', $this->currencyId);
+        return $currency->format($total) . ' earned';
+    }
+
+    protected function seedCharge(int $userId, float $amount, ?int $currencyId = null): void
     {
         $this->db->insert('xf_oc_charge', [
             'content_type' => 'post',
             'content_id' => $this->postId,
             'user_id' => $userId,
             'author_user_id' => $this->authorId,
-            'currency_id' => $this->currencyId,
+            'currency_id' => $currencyId ?? $this->currencyId,
             'amount' => number_format($amount, 2, '.', ''),
             'charge_date' => \XF::$time,
         ]);

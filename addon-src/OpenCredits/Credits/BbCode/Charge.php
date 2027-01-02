@@ -21,7 +21,7 @@ use XF\BbCode\Renderer\Html;
  */
 class Charge
 {
-    /** @var \WeakMap<Html, array<int, true>>|null Posts whose unlock count a renderer has shown. */
+    /** @var \WeakMap<Html, array<int, true>>|null Posts whose unlock stats a renderer has shown. */
     protected static ?\WeakMap $statsShown = null;
 
     /**
@@ -81,7 +81,7 @@ class Charge
             // children render so a nested block cannot take it.
             $stats = ChargeAccess::isAuthor($verdict) && $quote['unlocks'] > 0 && $currency
                 && self::claimStats($renderer, (int)$entity->getEntityId())
-                ? self::authorStats($quote['unlocks'], $quote['price'], $currency)
+                ? self::authorStats($quote['unlocks'], $quote['earned'], $currency)
                 : '';
 
             return self::renderChildren($children, $options, $renderer) . $stats;
@@ -179,11 +179,11 @@ class Charge
     /**
      * Author-only line showing how many members paid and how much that earned.
      */
-    protected static function authorStats(int $count, float $price, $currency): string
+    protected static function authorStats(int $count, float $earned, $currency): string
     {
         return \XF::app()->templater()->renderTemplate('public:oc_charge_author_stats', [
             'count' => $count,
-            'total' => $currency->format($count * $price),
+            'total' => $currency->format($earned),
         ]);
     }
 
