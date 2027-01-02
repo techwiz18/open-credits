@@ -45,6 +45,15 @@ class ChargeAmountsTest extends TestCase
         $this->assertSame([], Charge::amountsInMessage('[plain][charge=10]x[/charge][/plain]'));
     }
 
+    public function testIgnoresQuotedBlocks(): void
+    {
+        $this->assertSame([], Charge::amountsInMessage('[quote][charge=10]x[/charge][/quote]'));
+        $this->assertSame(
+            ['5'],
+            Charge::amountsInMessage('[QUOTE="a, post: 1"][charge=50]x[/charge][/QUOTE] [charge=5]y[/charge]')
+        );
+    }
+
     public function testIncludesRichCode(): void
     {
         $this->assertSame(['10'], Charge::amountsInMessage('[code=rich][charge=10]x[/charge][/code]'));

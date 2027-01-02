@@ -85,9 +85,9 @@
         "hash": "cf1b10ab999fb923e95d2761d2f06815"
     },
     "public/oc_charge_locked.html": {
-        "version_id": 940,
-        "version_string": "0.13.0",
-        "hash": "383454b408ebf28459412eccecdb5450"
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "06771027579bc55d3b2b7084f1f61bf0"
     },
     "public/oc_charge_unavailable.html": {
         "version_id": 936,

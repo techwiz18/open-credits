@@ -65,7 +65,9 @@ class RequestCacheTest extends TestCase
                     return 1;
                 }, RequestCache::instance()),
                 static function (): void {
-                }
+                },
+                static fn (): int => 1,
+                static fn (): float => 0.0
             );
         };
 

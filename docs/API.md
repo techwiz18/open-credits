@@ -133,7 +133,12 @@ purchase unlocks every `[charge]` block in the post; the post's price is the
 **highest** valid block, the reader is charged and the author credited (both
 ledger rows use the `charge` trigger). The BBCode renders a form that posts to
 `/credits/unlock`; the endpoint refuses banned and non-valid accounts (email
-confirmation, rejected, disabled).
+confirmation, rejected, disabled). A reader who cannot buy sees the price and
+why, without an Unlock button. The form sends the price shown, and the unlock
+is refused if the price has changed since. A customised `oc_charge_locked`
+template keeps working without that check until it adds the hidden `price`
+field (`{$priceValue}`); `{$canBuy}` and `{$reason}` drive the button and the
+explanation. A `[charge]` inside a post quote does not set a price.
 
 This is a **credits-gated display, not content protection**: the text remains
 in the post message. It is left out of quotes, plain-text snippets (including

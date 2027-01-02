@@ -6,8 +6,6 @@ namespace OpenCredits\Credits\Pub\Controller;
 
 use OpenCredits\Credits\Entity\Currency;
 use OpenCredits\Credits\Service\AccountStanding;
-use OpenCredits\Credits\Service\ChargeAccess;
-use OpenCredits\Credits\Service\ContentCharge;
 use OpenCredits\Credits\Service\Ledger;
 use OpenCredits\Credits\Service\WalletView;
 use XF\Mvc\ParameterBag;
@@ -348,10 +346,6 @@ class Credits extends AbstractController
         if (!$visitor->user_id) {
             return $this->noPermission();
         }
-        if (!AccountStanding::canUnlock((string)$visitor->user_state, !empty($visitor->is_banned))) {
-            return $this->noPermission();
-        }
-
         $contentType = $this->filter('content_type', 'str');
         $contentId = (int)$this->filter('content_id', 'uint');
 
@@ -365,62 +359,42 @@ class Credits extends AbstractController
             return $this->notFound();
         }
 
-        $authorId = (int)$content->user_id;
-        if ($authorId <= 0) {
-            return $this->error('This content cannot be unlocked.');
-        }
-
-        // Same verdict as rendering: authors, staff and ocChargeFree holders
-        // never pay (even without ocView); everyone else needs ocView.
         /** @var \OpenCredits\Credits\Service\Transact $svc */
         $svc = $this->service('OpenCredits\Credits:Transact');
-        $charge = $svc->contentCharge();
-        $verdict = $charge->access($content, $visitor);
-        if ($verdict === ChargeAccess::DENIED) {
-            return $this->noPermission();
-        }
-        if (ChargeAccess::allows($verdict)) {
-            return $this->redirect($content->getContentUrl());
-        }
-
-        $currencyId = $svc->primaryCurrencyId();
-        $currency = $this->em()->find('OpenCredits\Credits:Currency', $currencyId);
-        if (!$currency || !$currency->active) {
-            return $this->error('This content cannot be unlocked right now.');
-        }
-        $decimals = (int)$currency->decimals;
-
-        // One purchase unlocks the whole post, so the post's price is the
-        // module's decision (highest valid block). Never trust the submitted
-        // amount.
-        $amount = ContentCharge::priceForMessage((string)$content->message, $decimals);
-        if ($amount === null) {
-            return $this->error('This content cannot be unlocked right now.');
-        }
-
-        $this->assertNotFlooding('oc_unlock');
+        // Templates that predate the price check send no price.
+        $seenPrice = $this->filter('price', 'str');
         try {
-            $result = $charge->purchase(
-                (int)$visitor->user_id,
-                $authorId,
-                $currencyId,
-                $amount,
-                $contentType,
-                $contentId
+            $result = $svc->contentCharge()->unlock(
+                $content,
+                $visitor,
+                $seenPrice === '' ? null : $seenPrice,
+                function (): void {
+                    $this->assertNotFlooding('oc_unlock');
+                }
             );
+        } catch (\XF\Mvc\Reply\Exception $e) {
+            throw $e;
         } catch (\Throwable $e) {
             \XF::logException($e, false, 'OpenCredits unlock failed: ');
             return $this->error('Unlock failed due to a server error. Please try again.');
         }
 
-        if ($result === 'no_funds') {
-            return $this->error('You do not have enough credits to unlock this content.');
+        switch ($result['status']) {
+            case 'ok':
+            case 'allowed':
+                return $this->redirect($content->getContentUrl());
+            case 'denied':
+                return $this->noPermission();
+            case 'no_funds':
+                return $this->error('You do not have enough credits to unlock this content.');
+            case 'price_changed':
+                $currency = $this->em()->find('OpenCredits\Credits:Currency', $result['currency_id']);
+                return $this->error(\XF::phrase('oc_charge_price_changed', [
+                    'price' => $currency->format($result['price']),
+                ]));
+            default:
+                return $this->error('This content cannot be unlocked right now.');
         }
-        if (!in_array($result, ['ok', 'already_paid', 'self'], true)) {
-            return $this->error('This content cannot be unlocked right now.');
-        }
-
-        return $this->redirect($content->getContentUrl());
     }
 
     public function actionRedeem(ParameterBag $params): AbstractReply

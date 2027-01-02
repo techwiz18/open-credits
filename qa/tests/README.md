@@ -116,19 +116,25 @@ Covered today:
   prior-purchase memo with a counting DB stub, and purchase wiring through
   `LedgerWrite`: one two-leg movement, quantized charge row and events, verdict
   mapping, and inactive/zero-rounded prices refused before `already_paid`.
+- `ChargeQuoteTest` (unit) — the charge quote: every verdict and cannot-buy
+  reason, saved versus block price, the author unlock count, the
+  outside-forum-posts rule, and every `unlock()` status (including a changed
+  price and the pre-purchase guard).
 - `ChargeAccessTest` (unit) — the pure verdict matrix (`denied` → `author` →
   `staff` → `bypass` → `paid` → `locked`), every exemption and the ownerless
   case.
 - `ChargeRenderTest` — the renderer gates and fail-closed states: guest,
-  non-paid/paid member, author stats, admin bypass, inactive currency,
-  invalid price, and two-price posts using the highest price; blocked
-  (banned/email-confirm) payers cannot unlock via the controller; an exempt
+  non-paid/paid member, one author stats line per post, admin bypass, inactive
+  currency, invalid price, and the locked box for each cannot-buy case
+  (funds, standing, author cannot receive, unsaved price); a denied or blocked
+  member cannot unlock via the controller; an exempt
   crafted POST writes nothing, moves no credits and adds no ledger rows; and
   a purchase through the service is visible to the next render in the same
   request.
 - `ChargeUnlockTest` — a crafted cheap `amount` still charges the post's
-  highest valid `[charge]` block; a repeat POST writes no second charge; and
-  a guest POST is refused with 403.
+  highest valid `[charge]` block; a repeat POST writes no second charge; a
+  `price` that no longer matches is refused; and a guest POST is refused with
+  403.
 - `BackfillTest` — the historical backfill through `Service/BackfillRunner`:
   the preview/run query applies the event's forum/group scope and skips first
   posts; the runner writes an `event_id` marker, is idempotent, reports the

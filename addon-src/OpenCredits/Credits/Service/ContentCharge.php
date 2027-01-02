@@ -3,9 +3,9 @@
 namespace OpenCredits\Credits\Service;
 
 /**
- * One decision for [charge] premium content: what a post costs and what a
- * purchase does. Render, unlock, and the ledger read the price through
- * priceForMessage(), so a locked box, an unlock POST, and the charge row can
+ * One decision for [charge] premium content: what a member sees on a post,
+ * what it costs them and what a purchase does. Render and the unlock POST act
+ * on the same charge quote, so a locked box, an unlock and the charge row can
  * never disagree.
  *
  * Price rules: one purchase unlocks the whole post, so the post costs its
@@ -17,6 +17,14 @@ namespace OpenCredits\Credits\Service;
  */
 class ContentCharge
 {
+    /** Why a locked member cannot buy; in the order quote() applies them. */
+    public const NO_CURRENCY = 'no_currency';
+    public const NO_PRICE = 'no_price';
+    public const GUEST = 'guest';
+    public const STANDING = 'standing';
+    public const AUTHOR_CANNOT_RECEIVE = 'author';
+    public const NO_FUNDS = 'funds';
+
     /** @var mixed DB adapter */
     protected $db;
 
@@ -35,15 +43,36 @@ class ContentCharge
      */
     protected $paidMemo = [];
 
+    /** @var callable(): int */
+    protected $primaryCurrencyId;
+
+    /** @var callable(int, int): float Member balance, by user and currency. */
+    protected $balance;
+
+    /** @var array<int, array<string, mixed>|null> */
+    protected $currencyMemo = [];
+
+    /** @var array<int, bool> */
+    protected $receiveMemo = [];
+
     /**
      * @param mixed $db
      * @param callable(int, int, float, string, int): void $postCommit
+     * @param callable(): int $primaryCurrencyId
+     * @param callable(int, int): float $balance
      */
-    public function __construct($db, LedgerWrite $ledgerWrite, callable $postCommit)
-    {
+    public function __construct(
+        $db,
+        LedgerWrite $ledgerWrite,
+        callable $postCommit,
+        callable $primaryCurrencyId,
+        callable $balance
+    ) {
         $this->db = $db;
         $this->ledgerWrite = $ledgerWrite;
         $this->postCommit = $postCommit;
+        $this->primaryCurrencyId = $primaryCurrencyId;
+        $this->balance = $balance;
     }
 
     /**
@@ -100,12 +129,223 @@ class ContentCharge
 
     /**
      * The stored post's price: the highest valid [charge] block in its
-     * message. Previews and quotes render a message different from the stored
-     * post, so they pass that block's own option back through priceOf().
+     * message, ignoring blocks inside a post quote.
      */
     public static function priceForMessage(string $message, int $decimals): ?float
     {
         return self::priceOf(self::amountsInMessage($message), $decimals);
+    }
+
+    /**
+     * The charge quote: what this member sees and can buy on this content.
+     * `price` and `currency_id` are resolved only for a locked member or the
+     * author; `reason` is set only when locked and the member cannot buy.
+     * The standing, receivability and balance reads are advisory: purchase()
+     * re-checks under lock.
+     *
+     * Outside forum posts there is nothing to charge for: the block shows to
+     * guests and to members who may view the add-on.
+     *
+     * @param mixed $content The rendered entity, if any
+     * @param mixed $visitor
+     * @param string|null $option The block's own price, shown when the post
+     *        has no valid saved price
+     *
+     * @return array{verdict: string, reason: ?string, currency_id: int, price: ?float, balance: ?float, unlocks: int}
+     */
+    public function quote($content, $visitor, ?string $option = null): array
+    {
+        $userId = (int)($visitor->user_id ?? 0);
+        $quote = [
+            'verdict' => ChargeAccess::DENIED,
+            'reason' => null,
+            'currency_id' => 0,
+            'price' => null,
+            'balance' => null,
+            'unlocks' => 0,
+        ];
+
+        if (!is_object($content)
+            || !method_exists($content, 'getEntityContentType')
+            || $content->getEntityContentType() !== 'post'
+        ) {
+            if ($userId <= 0 || $visitor->hasPermission('general', 'ocView')) {
+                $quote['verdict'] = ChargeAccess::BYPASS;
+            }
+            return $quote;
+        }
+
+        $verdict = $quote['verdict'] = $this->access($content, $visitor);
+        $isAuthor = ChargeAccess::isAuthor($verdict);
+        if ($verdict === ChargeAccess::DENIED || (ChargeAccess::allows($verdict) && !$isAuthor)) {
+            return $quote;
+        }
+
+        $currencyId = (int)($this->primaryCurrencyId)();
+        $currency = $this->activeCurrency($currencyId);
+        $saved = null;
+        if ($currency) {
+            $decimals = (int)$currency['decimals'];
+            $saved = $this->savedPrice($content, $decimals);
+            $quote['currency_id'] = $currencyId;
+            $quote['price'] = $saved ?? self::priceOf([(string)$option], $decimals);
+        }
+
+        if ($isAuthor) {
+            if ($quote['price'] !== null) {
+                $quote['unlocks'] = $this->memoUnlockCount(
+                    'post',
+                    (int)$content->getEntityId(),
+                    $currencyId,
+                    $quote['price']
+                );
+            }
+            return $quote;
+        }
+
+        if ($currency && $userId > 0) {
+            $quote['balance'] = (float)($this->balance)($userId, $currencyId);
+        }
+
+        if (!$currency) {
+            $quote['reason'] = self::NO_CURRENCY;
+        } elseif ($saved === null) {
+            $quote['reason'] = self::NO_PRICE;
+        } elseif ($userId <= 0) {
+            $quote['reason'] = self::GUEST;
+        } elseif (!AccountStanding::canUnlock((string)$visitor->user_state, !empty($visitor->is_banned))) {
+            $quote['reason'] = self::STANDING;
+        } elseif (!$this->authorCanReceive((int)$content->user_id)) {
+            $quote['reason'] = self::AUTHOR_CANNOT_RECEIVE;
+        } elseif ($quote['balance'] < $saved) {
+            $quote['reason'] = self::NO_FUNDS;
+        }
+
+        return $quote;
+    }
+
+    /**
+     * Buys the content at the quoted price. Status is 'ok', 'allowed' (nothing
+     * to buy), 'denied', 'unavailable', 'price_changed' or 'no_funds'.
+     *
+     * @param mixed $content
+     * @param mixed $visitor
+     * @param string|null $seenPrice The price the member was shown; checked
+     *        only when sent
+     * @param callable(): void|null $beforePurchase Runs only when a purchase
+     *        is about to be attempted, and may throw to stop it
+     *
+     * @return array{status: string, price: ?float, currency_id: int}
+     */
+    public function unlock($content, $visitor, ?string $seenPrice = null, ?callable $beforePurchase = null): array
+    {
+        $quote = $this->quote($content, $visitor);
+        $result = static fn (string $status): array => [
+            'status' => $status,
+            'price' => $quote['price'],
+            'currency_id' => $quote['currency_id'],
+        ];
+
+        if ($quote['verdict'] === ChargeAccess::DENIED) {
+            return $result('denied');
+        }
+        $authorId = (int)($content->user_id ?? 0);
+        if ($authorId <= 0) {
+            return $result('unavailable');
+        }
+        if (ChargeAccess::allows($quote['verdict'])) {
+            return $result('allowed');
+        }
+
+        switch ($quote['reason']) {
+            case self::GUEST:
+            case self::STANDING:
+                return $result('denied');
+            case self::NO_CURRENCY:
+            case self::NO_PRICE:
+            case self::AUTHOR_CANNOT_RECEIVE:
+                return $result('unavailable');
+        }
+
+        if ($seenPrice !== null
+            && (!is_numeric($seenPrice) || abs((float)$seenPrice - $quote['price']) > 0.00001)
+        ) {
+            return $result('price_changed');
+        }
+        if ($quote['reason'] === self::NO_FUNDS) {
+            return $result('no_funds');
+        }
+
+        if ($beforePurchase) {
+            $beforePurchase();
+        }
+        $status = $this->purchase(
+            (int)$visitor->user_id,
+            $authorId,
+            $quote['currency_id'],
+            $quote['price'],
+            (string)$content->getEntityContentType(),
+            (int)$content->getEntityId()
+        );
+        if ($status === 'ok' || $status === 'already_paid') {
+            return $result('ok');
+        }
+        return $result($status === 'no_funds' ? 'no_funds' : 'unavailable');
+    }
+
+    /** @return array<string, mixed>|null */
+    protected function activeCurrency(int $currencyId): ?array
+    {
+        if (!array_key_exists($currencyId, $this->currencyMemo)) {
+            $row = $this->db->fetchRow(
+                'SELECT decimals, active FROM xf_oc_currency WHERE currency_id = ?',
+                $currencyId
+            );
+            $this->currencyMemo[$currencyId] = $row && (int)$row['active'] ? $row : null;
+        }
+        return $this->currencyMemo[$currencyId];
+    }
+
+    protected function authorCanReceive(int $authorId): bool
+    {
+        if (!array_key_exists($authorId, $this->receiveMemo)) {
+            $row = $this->db->fetchRow(
+                'SELECT user_state, is_banned FROM xf_user WHERE user_id = ?',
+                $authorId
+            );
+            $this->receiveMemo[$authorId] = $row
+                && AccountStanding::canReceive((string)$row['user_state'], !empty($row['is_banned']));
+        }
+        return $this->receiveMemo[$authorId];
+    }
+
+    /**
+     * The saved post's price, cached per message at the currency's precision.
+     *
+     * @param mixed $content
+     */
+    protected function savedPrice($content, int $decimals): ?float
+    {
+        $message = (string)$content->message;
+        $key = $content->getEntityContentType() . ':' . $content->getEntityId() . ':' . $decimals
+            . ':' . md5($message);
+        return RequestCache::instance()->price($key, function () use ($message, $decimals): ?float {
+            return self::priceOf($this->amountsIn($message), $decimals);
+        });
+    }
+
+    /** @return string[] */
+    protected function amountsIn(string $message): array
+    {
+        return self::amountsInMessage($message);
+    }
+
+    protected function memoUnlockCount(string $contentType, int $contentId, int $currencyId, float $amount): int
+    {
+        $key = $contentType . ':' . $contentId . ':' . $currencyId . ':' . sprintf('%.2f', $amount);
+        return RequestCache::instance()->unlockCount($key, function () use ($contentType, $contentId, $currencyId, $amount): int {
+            return $this->unlockCount($contentType, $contentId, $currencyId, $amount);
+        });
     }
 
     /**
@@ -348,7 +588,8 @@ class ContentCharge
                 $out[] = (string)($node['option'] ?? '');
                 continue;
             }
-            if ($tag === 'plain') {
+            // A quoted block is someone else's price.
+            if ($tag === 'plain' || $tag === 'quote') {
                 continue;
             }
             if ($tag === 'code' && strtolower((string)($node['option'] ?? '')) !== 'rich') {
