@@ -56,7 +56,7 @@ One option per surface/component, fixed order, defaults preserve current behavio
 
 ## Charge pricing
 
-One purchase unlocks the whole post, so the price is the **highest valid `[charge]` block** (`Charge::maxAmount()`). Never charge the cheapest block: a crafted POST or a cheap locked box would otherwise unlock the expensive blocks too. The unlock form's amount is informational; the server derives the price from the post.
+One purchase unlocks the whole post, so the price is the **highest valid `[charge]` block** (`ContentCharge::quote()`). Never charge the cheapest block: a crafted POST or a cheap locked box would otherwise unlock the expensive blocks too. The server derives the price from the post; the unlock form sends the price the member saw only so a changed price is refused. Render and unlock act on the charge quote; do not re-derive price or denial in either.
 
 ## Checks before finishing
 

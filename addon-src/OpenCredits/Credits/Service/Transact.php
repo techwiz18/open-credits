@@ -478,7 +478,9 @@ class Transact extends AbstractService
                 $this->ledgerWrite(),
                 function (int $userId, int $currencyId, float $amount, string $contentType, int $contentId): void {
                     $this->fireAdjustEvent([$userId, $currencyId, $amount, Ledger::TRIGGER_CHARGE, $contentId]);
-                }
+                },
+                fn (): int => $this->primaryCurrencyId(),
+                fn (int $userId, int $currencyId): float => $this->getBalance($userId, $currencyId)
             );
         });
     }

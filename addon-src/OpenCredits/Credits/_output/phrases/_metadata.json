@@ -71,11 +71,29 @@
         "version_string": "0.10.1",
         "hash": "1cfa47e61ea5d47d9d78aefe2e7129b6"
     },
+    "oc_charge_blocked_standing.txt": {
+        "global_cache": false,
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "1743828b51ccabbfb150a5f6e641c6fe"
+    },
+    "oc_charge_blocked_unavailable.txt": {
+        "global_cache": false,
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "519f2f931a9a0857ef8ed0789762807d"
+    },
     "oc_charge_email_notice.txt": {
         "global_cache": false,
         "version_id": 1000070,
         "version_string": "1.0.0",
         "hash": "9a1766d675f7ab96c191aeb61ee420ec"
+    },
+    "oc_charge_price_changed.txt": {
+        "global_cache": false,
+        "version_id": 1000170,
+        "version_string": "1.0.1",
+        "hash": "0383c56871087417ab57373039f32afb"
     },
     "oc_charge_redacted.txt": {
         "global_cache": false,

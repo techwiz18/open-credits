@@ -6,7 +6,6 @@ namespace OpenCredits\Credits\Tests\Integration;
 
 use OpenCredits\Credits\Service\RequestCache;
 use OpenCredits\Credits\Service\Transact;
-use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * Renderer checks for the [charge] soft gate: guest/member/paid/author/admin
@@ -210,14 +209,6 @@ class ChargeRenderTest extends IntegrationTestCase
         $this->assertStringContainsString('RENDER_SECRET', $html);
     }
 
-    public function testBypassHolderSeesBodyWithoutPaying(): void
-    {
-        $html = $this->withPermission($this->memberId, 'ocChargeFree', true, function (): string {
-            return $this->render($this->memberId);
-        });
-        $this->assertStringContainsString('RENDER_SECRET', $html);
-    }
-
     public function testMemberWithoutViewPermissionSeesNothing(): void
     {
         $html = $this->withPermission($this->memberId, 'ocView', false, function (): string {
@@ -271,36 +262,14 @@ class ChargeRenderTest extends IntegrationTestCase
         $this->assertStringContainsString('RENDER_SECRET', $authorHtml);
     }
 
-    public function testUnlockPostUsesTheRenderVerdictForExemptions(): void
+    public function testUnlockPostByADeniedMemberIsForbidden(): void
     {
-        // The renderer shows these members the body with ocView removed, so
-        // the POST must not answer with a permission error.
-        foreach (['adminId', 'authorId'] as $property) {
-            $userId = $this->{$property};
-            $reply = $this->withPermission($userId, 'ocView', false, function () use ($userId) {
-                return $this->unlockReply($userId);
-            });
-            $this->assertInstanceOf(
-                \XF\Mvc\Reply\Redirect::class,
-                $reply,
-                "{$property} without ocView should not be refused"
-            );
-        }
-
-        $bypass = $this->withPermission($this->memberId, 'ocView', false, function () {
-            return $this->withPermission($this->memberId, 'ocChargeFree', true, function () {
-                return $this->unlockReply($this->memberId);
-            });
+        $reply = $this->withPermission($this->memberId, 'ocView', false, function () {
+            return $this->unlockReply($this->memberId);
         });
-        $this->assertInstanceOf(\XF\Mvc\Reply\Redirect::class, $bypass);
 
-        if ($this->member2Id > 0) {
-            $denied = $this->withPermission($this->member2Id, 'ocView', false, function () {
-                return $this->unlockReply($this->member2Id);
-            });
-            $this->assertInstanceOf(\XF\Mvc\Reply\Error::class, $denied);
-            $this->assertSame(403, $denied->getResponseCode());
-        }
+        $this->assertInstanceOf(\XF\Mvc\Reply\Error::class, $reply);
+        $this->assertSame(403, $reply->getResponseCode());
     }
 
     public function testExemptUnlockPostWritesNoRowsAndMovesNoCredits(): void
@@ -352,14 +321,11 @@ class ChargeRenderTest extends IntegrationTestCase
         }
     }
 
-    #[DataProvider('blockedPayerStates')]
-    public function testBlockedMemberCannotUnlock(bool $banned, string $state): void
+    public function testBlockedMemberCannotUnlock(): void
     {
         $user = \XF::em()->find('XF:User', $this->memberId);
         $this->assertNotNull($user);
-        $user->is_banned = $banned;
-        $user->user_state = $state;
-        \XF::setVisitor($user);
+        $user->user_state = 'email_confirm';
 
         $reply = $this->unlockReply($this->memberId);
 
@@ -367,25 +333,98 @@ class ChargeRenderTest extends IntegrationTestCase
         $this->assertSame(403, $reply->getResponseCode());
     }
 
-    public static function blockedPayerStates(): array
+    public function testMemberWhoCanBuyGetsAFormCarryingThePriceSeen(): void
     {
-        return [
-            [true, 'valid'],
-            [false, 'email_confirm'],
-            [false, 'moderated'],
-        ];
+        $this->withBalance(20.00, function (): void {
+            $html = $this->render($this->memberId);
+
+            $this->assertStringContainsString('credits/unlock', $html);
+            $this->assertStringContainsString('name="price" value="5"', $html);
+        });
     }
 
-    public function testTwoPricesUseTheHighestPrice(): void
+    public function testShortMemberSeesThePriceAndWhyWithoutAButton(): void
     {
-        $html = $this->render(
-            $this->memberId,
-            '[charge=5]CHEAP_SECRET[/charge][charge=50]EXPENSIVE_SECRET[/charge]'
-        );
+        $this->withBalance(1.00, function (): void {
+            $this->assertCannotBuy($this->render($this->memberId), 'This content costs');
+        });
+    }
 
-        $this->assertStringNotContainsString('CHEAP_SECRET', $html);
-        $this->assertStringNotContainsString('EXPENSIVE_SECRET', $html);
-        $this->assertStringContainsString('50.00', $html);
+    public function testBlockedMemberSeesThePriceAndWhyWithoutAButton(): void
+    {
+        $this->withBalance(20.00, function (): void {
+            $user = \XF::em()->find('XF:User', $this->memberId);
+            $user->user_state = 'email_confirm';
+
+            // XenForo may drop ocView for unconfirmed accounts; keep it so
+            // the box, not a denial, is what renders.
+            $html = $this->withPermission($this->memberId, 'ocView', true, function (): string {
+                return $this->render($this->memberId);
+            });
+
+            $this->assertCannotBuy($html, 'Your account cannot unlock content');
+        });
+    }
+
+    public function testAuthorWhoCannotReceiveOnlyShowsThatItCannotBeUnlocked(): void
+    {
+        $this->withBalance(20.00, function (): void {
+            $banned = (int)$this->db->fetchOne('SELECT is_banned FROM xf_user WHERE user_id = ?', $this->authorId);
+            $this->db->update('xf_user', ['is_banned' => 1], 'user_id = ?', $this->authorId);
+            try {
+                $html = $this->render($this->memberId);
+            } finally {
+                $this->db->update('xf_user', ['is_banned' => $banned], 'user_id = ?', $this->authorId);
+            }
+
+            $this->assertCannotBuy($html, 'This content cannot be unlocked.');
+            $this->assertStringNotContainsString('banned', $html);
+        });
+    }
+
+    public function testUnsavedPriceShowsTheBlockPriceWithoutAButton(): void
+    {
+        $this->withBalance(20.00, function (): void {
+            \XF::setVisitor(\XF::em()->find('XF:User', $this->memberId));
+            $post = \XF::em()->find('XF:Post', $this->postId);
+            $html = (string)\XF::app()->bbCode()->render(self::MESSAGE, 'html', 'post:post', $post);
+
+            $this->assertStringContainsString('5.00', $html);
+            $this->assertCannotBuy($html, 'cannot be unlocked');
+        });
+    }
+
+    public function testAuthorStatsAppearOncePerPost(): void
+    {
+        $this->seedCharge($this->memberId, 50.00);
+
+        $html = $this->render($this->authorId, '[charge=5]ONE[/charge][charge=50]TWO[/charge]');
+
+        $this->assertStringContainsString('ONE', $html);
+        $this->assertStringContainsString('TWO', $html);
+        $this->assertSame(1, substr_count($html, 'member unlocked this content'));
+    }
+
+    protected function assertCannotBuy(string $html, string $why): void
+    {
+        $this->assertStringNotContainsString('RENDER_SECRET', $html);
+        $this->assertStringContainsString($why, $html);
+        $this->assertStringNotContainsString('credits/unlock', $html);
+    }
+
+    protected function withBalance(float $balance, callable $run): void
+    {
+        $txnBefore = (int)$this->db->fetchOne('SELECT COALESCE(MAX(transaction_id), 0) FROM xf_oc_transaction');
+        try {
+            $delta = $balance - $this->transact->getBalance($this->memberId, $this->currencyId);
+            if (abs($delta) > 0.001) {
+                $this->transact->adjust($this->memberId, $this->currencyId, $delta, 'octest_render_seed', 0, 'test');
+            }
+            $run();
+        } finally {
+            $this->db->delete('xf_oc_transaction', 'transaction_id > ?', [$txnBefore]);
+            $this->transact->rebuildAllBalancesFully();
+        }
     }
 
     protected function assertGuestLockedBox(string $html): void

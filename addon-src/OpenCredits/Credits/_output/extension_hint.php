@@ -13,6 +13,11 @@ namespace OpenCredits\Credits\XF\Alert
 	class XFCP_User extends \XF\Alert\User {}
 }
 
+namespace OpenCredits\Credits\XF\BbCode\Renderer
+{
+	class XFCP_Html extends \XF\BbCode\Renderer\Html {}
+}
+
 namespace OpenCredits\Credits\XF\Entity
 {
 	class XFCP_Post extends \XF\Entity\Post {}

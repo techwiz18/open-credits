@@ -9,14 +9,15 @@
 			<a href="{{ link('login') }}" class="button button--primary">{{ phrase('log_in') }}</a>
 		<xf:else />
 			<div>{{ phrase('oc_charge_price_hint', {'price': $price}) }}</div>
-			<xf:if is="$canAfford">
+			<xf:if is="$canBuy">
 				<xf:form action="{{ link('credits/unlock') }}" class="oc-charge-form">
 					<input type="hidden" name="content_type" value="{$contentType}" />
 					<input type="hidden" name="content_id" value="{$contentId}" />
+					<input type="hidden" name="price" value="{$priceValue}" />
 					<button type="submit" class="button button--primary">{{ phrase('oc_charge_unlock_for_x', {'price': $price}) }}</button>
 				</xf:form>
 			<xf:else />
-				<div class="blockMessage blockMessage--warning">{{ phrase('oc_charge_insufficient', {'balance': $balanceFormatted, 'price': $price}) }}</div>
+				<div class="blockMessage blockMessage--warning">{$reason}</div>
 			</xf:if>
 		</xf:if>
 	</div>

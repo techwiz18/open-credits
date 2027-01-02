@@ -25,12 +25,13 @@ The licensed XenForo runtime unpacks under `src/`, with the XF tree at
 | `Service/DemurrageRunner.php` | Demurrage pass lifecycle behind `run(batchSize, force, budget) → busy / done / resume`; owns the burn math (`burn()`) and the "pass can run" verdict, so preview and the pass share one formula; burns and orphan purges go through the `LedgerWrite` module supplied by `Transact` |
 | `Service/BackfillRunner.php` | Historical-backfill lifecycle behind `preview()` and `run(eventIds, scope, force, batchSize) → done / incomplete / rebuild_failed / no_events / no_eligible_events / inactive_currencies`; owns the candidate query, the `AwardScope` tally, the batch loop, the resume/completion marker, and the post-run rebuild, so preview and the run share one query; ledger rows go through the `LedgerWrite` module supplied by `Transact` |
 | `Service/HistoryPrune.php` | **The one history-prune module**: `preview()` and `run()` over one `deletable()` predicate and one current-day cutoff; batches per-member snapshots; `Transact::pruneHistory()` and the admin Tools preview/save both go through it |
-| `Service/ContentCharge.php` | `[charge]` premium-content module: the one access verdict (built on `ChargeAccess`), parser-based post price (highest valid block), idempotent per-(content, member, currency) purchase (charge row plus one two-leg `LedgerWrite` movement), paid/unlock-count reads, orphan unlock-row purge, and the per-request prior-purchase memo |
+| `Service/ContentCharge.php` | `[charge]` premium-content module: the one access verdict (built on `ChargeAccess`), the **charge quote** and `unlock()` that render and the unlock POST act on, parser-based post price (highest valid block), idempotent per-(content, member, currency) purchase (charge row plus one two-leg `LedgerWrite` movement), paid/unlock-count reads, orphan unlock-row purge, and the per-request prior-purchase memo |
 | `Service/ChargeAccess.php` | **The one charge-access verdict table**: `denied` → `author` → `staff` → `bypass` → `paid` → `locked`, pure so render and unlock share one answer |
 | `Service/ChargeRedactor.php` | **The one way charged text is removed** from a message, on XenForo's parser tree |
 | `XF/Str/Formatter.php`, `XF/Entity/Post.php`, `XF/Search/Data/Post.php`, `XF/Search/Data/Thread.php` | Class extensions that apply `ChargeRedactor` to snippets and quotes, the API `message`, and the search index |
 | `Entity/Currency.php`, `Entity/CreditEvent.php`, `Entity/Transaction.php` | Entity structures for the 3 tables |
-| `BbCode/Charge.php` | `[charge=X]` renderer: view gates, locked box, author stats |
+| `BbCode/Charge.php` | `[charge=X]` renderer: formats the charge quote as body, locked box or author stats |
+| `XF/BbCode/Renderer/Html.php` | Class extension that resets per-message `[charge]` state as each render starts (XenForo reuses renderers) |
 | `Pub/Controller/Credits.php` | `/credits` wallet, `/credits/member` profile tab, redeem/transfer save; legacy transfer/redeem GETs redirect. Maps `WalletView` values into history/action params |
 | `Widget/TopHolders.php` | "Top credit holders" leaderboard widget (top N by balance, one currency, `ocView`-gated); keeps only its guest gate — currency visibility/selection comes from `WalletView`. Lists strict `valid` accounts only — a display choice, not account standing |
 | `Cli/Command/Rebuild.php` | `oc-credits:rebuild` CLI (calls the service) |
@@ -274,33 +275,38 @@ change fires the `oc_credits_adjust` code event with
   fetch. Templates: `oc_widget_top_holders` (public) and
   `widget_def_options_oc_top_holders` (admin options: count, currency, guests).
 * `[charge=X]…[/charge]` (`BbCode/Charge.php`) shows a locked box in place of
-  the post content until the reader pays X of the primary currency. Access is
-  one verdict from `ContentCharge::access($post, $visitor)`, resolved by the
-  pure `ChargeAccess` table in this priority: `denied` (non-exempt member
-  without `ocView`), `author`, `staff`/admin/moderator, `ocChargeFree`
-  bypass, `paid` (a charge row exists for the member, any currency), then
-  `locked`. Author beats staff so the stats line renders once; guests stay
-  locked even if the guest group is granted the bypass. Render shows the body,
-  the locked box, the author stats line or nothing according to the verdict.
+  the post content until the reader pays X of the primary currency. Render and
+  the unlock POST act on one **charge quote**,
+  `ContentCharge::quote($post, $visitor, $blockOption)`: the access verdict,
+  the currency, price, balance and unlock count as plain values, and, for a
+  locked member, why they cannot buy. Outside forum posts it answers only
+  `bypass` (guests and `ocView`) or `denied`. The verdict comes from the pure
+  `ChargeAccess` table in this priority: `denied` (non-exempt member without
+  `ocView`), `author`, `staff`/admin/moderator, `ocChargeFree` bypass, `paid`
+  (a charge row exists for the member, any currency), then `locked`. Author
+  beats staff so the stats line renders once; guests stay locked even if the
+  guest group is granted the bypass. The cannot-buy reasons, in priority:
+  no active currency, no saved price, guest, account standing, author cannot
+  receive, funds. Standing, receivability and balance are advisory reads;
+  `purchase()` re-checks under lock.
   This is a **credits-gated display, not content protection**: the body
   remains in the post message. Convention: anything that shows a message
   outside the gated renderer removes charged text with `ChargeRedactor`, and
   the email renderer always shows a notice because mail is rendered under the
-  sender, not the recipient. The unlock form posts to `/credits/unlock`, which loads
-  the post, checks `canView()` and the visitor's account state
-  (banned/email-confirm are refused), reads the same verdict (`denied` → 403,
-  any allowed verdict → redirect), derives the price from the post's parsed
-  `[charge]` blocks (the **highest** valid block, since one purchase unlocks
-  the post; the client cannot set it), calls `ContentCharge::purchase()`, and
-  redirects back. Render, unlock, and the ledger read the same
-  `ContentCharge::priceForMessage()` decision. One purchase per (post, member)
-  unlocks every block in that post. The author also sees a per-block
-  "Members unlocked: N · total earned" line. `Transact::contentCharge()`
-  returns one module per request from the request cache; it memoises each
-  member's prior-purchase answer per content, and a committed purchase
-  invalidates the cache so an integrator purchase is visible to the next
-  render. The renderer reads the post price and unlock count through the same
-  cache.
+  sender, not the recipient.
+* The price is the **highest** valid `[charge]` block in the saved message,
+  since one purchase unlocks the post; blocks inside a post quote (a
+  `[quote]` naming a `post:`) do not count. A message with no valid saved price shows the block's own price with
+  no Unlock button. The unlock form posts to `/credits/unlock`, which checks
+  `canView()` and calls `ContentCharge::unlock()`: it acts on a fresh quote,
+  refuses a submitted `price` that no longer matches (no `price`, as from an
+  older customised template, skips the check), and runs the flood check only
+  before calling `purchase()`. One purchase per (post, member) unlocks every
+  block. The author sees one "Members unlocked: N · total earned" line per
+  post. `Transact::contentCharge()` returns one module per request from the
+  request cache; it memoises each member's prior-purchase answer per content,
+  and a committed purchase invalidates the cache so an integrator purchase is
+  visible to the next render.
 * The `charge` button is added once to the editor toolbar (`moreText` group,
   all viewports) by `Setup::syncEditorButton()` on install/upgrade; existing
   placements are left alone, and admins can move or remove it via the BB code
@@ -358,11 +364,12 @@ change fires the `oc_credits_adjust` code event with
   cannot serve a stale read. `Listener::visitorSetup()`
   calls `RequestCache::reset()` at the request boundary; tests call it between
   cases. There is no per-section clear method left to call. `ContentCharge` keeps
-  its prior-purchase memo as an instance property inside the cache, and a
+  its prior-purchase, currency and author-standing memos as instance properties
+  inside the cache, and a
   purchase writes through `LedgerWrite::commit()`, which invalidates the cache
   so the next access check is DB-fresh.
-  `BbCode\Charge` reads its post price and unlock count through the same cache
-  instead of keeping statics of its own.
+  The charge quote reads the post price and unlock count through the same
+  cache.
 * Id-list parsing (JSON columns, comma-separated form input) lives in exactly
   one place: `CreditEvent::decodeIdList()`. Do not add local copies.
 * Forum-node context is asked of `AwardScope::needsNodeContext()` over

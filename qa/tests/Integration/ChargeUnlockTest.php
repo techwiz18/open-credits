@@ -165,10 +165,33 @@ class ChargeUnlockTest extends IntegrationTestCase
         $this->assertSame(403, $reply->getResponseCode());
     }
 
+    public function testUnlockIsRefusedWhenThePriceSeenNoLongerMatches(): void
+    {
+        $this->db->update('xf_post', ['message' => '[charge=5]SECRET[/charge]'], 'post_id = ?', [$this->postId]);
+        \XF::em()->clearEntityCache();
+        $txnBefore = (int)$this->db->fetchOne('SELECT COALESCE(MAX(transaction_id), 0) FROM xf_oc_transaction');
+        $this->transact->adjust($this->memberId, $this->currencyId, 100.00, 'octest_unlock_seed', 0, 'test');
+        $bought = function (): bool {
+            return $this->transact->hasPaidForContent($this->memberId, 'post', $this->postId);
+        };
+
+        try {
+            $reply = $this->unlock($this->memberId, '3');
+            $this->assertInstanceOf(\XF\Mvc\Reply\Error::class, $reply);
+            $this->assertStringContainsString('5.00', (string)$reply->getErrors()[0]);
+            $this->assertFalse($bought());
+
+            $this->assertInstanceOf(\XF\Mvc\Reply\Redirect::class, $this->unlock($this->memberId, '5'));
+            $this->assertTrue($bought());
+        } finally {
+            $this->db->delete('xf_oc_transaction', 'transaction_id > ?', [$txnBefore]);
+        }
+    }
+
     /**
      * Runs the unlock POST as $userId (or a guest when null).
      */
-    protected function unlock(?int $userId): \XF\Mvc\Reply\AbstractReply
+    protected function unlock(?int $userId, ?string $price = null): \XF\Mvc\Reply\AbstractReply
     {
         \XF::setVisitor($userId ? \XF::em()->find('XF:User', $userId) : null);
 
@@ -178,7 +201,7 @@ class ChargeUnlockTest extends IntegrationTestCase
                 'content_type' => 'post',
                 'content_id' => $this->postId,
                 'amount' => 5,
-            ],
+            ] + ($price === null ? [] : ['price' => $price]),
             [],
             [],
             ['REQUEST_METHOD' => 'POST']
