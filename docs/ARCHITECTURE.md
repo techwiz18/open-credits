@@ -319,8 +319,8 @@ change fires the `oc_credits_adjust` code event with
 ## Conventions for new work
 
 * Currency rules live on `Entity/Currency`: save and delete currencies through
-  the entity and do not repeat its checks in a caller. Only `Setup` writes
-  `xf_oc_currency` directly. A primary switch changes no balances, so it does
+  the entity and do not repeat its checks in a caller. Outside the
+  entity, only `Setup` writes `xf_oc_currency` directly. A primary switch changes no balances, so it does
   not rebuild and does not repair drift; the Tools rebuild does that.
 * Never write balances, the primary-currency mirror or insert ledger rows
   outside `Service/LedgerWrite.php` (callers reach it through

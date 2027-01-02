@@ -62,13 +62,8 @@ class CurrencyLifecycleTest extends IntegrationTestCase
         }
         $this->cleanup();
         $this->transact->requestCache()->invalidate();
-        if ($this->userId) {
-            $this->db->query(
-                'UPDATE xf_user SET oc_credits = COALESCE((SELECT balance FROM xf_oc_balance'
-                . ' WHERE user_id = ? AND currency_id = ?), 0) WHERE user_id = ?',
-                [$this->userId, $this->originalPrimary, $this->userId]
-            );
-        }
+        // A switch rewrites every member's mirror, so put them all back.
+        $this->transact->ledgerWrite()->recopyPrimaryMirror();
     }
 
     public function testLoweringPrecisionOverFractionalBalancesIsRefused(): void
@@ -91,6 +86,15 @@ class CurrencyLifecycleTest extends IntegrationTestCase
         $currency->save();
 
         $this->assertSame(1, (int)$this->column($currency->currency_id, 'decimals'));
+    }
+
+    public function testPrecisionBeyondTheStoredScaleIsRefused(): void
+    {
+        $currency = $this->createCurrency();
+        $currency->decimals = 3;
+
+        $this->assertFalse($currency->preSave());
+        $this->assertArrayHasKey('decimals', $currency->getErrors());
     }
 
     /**

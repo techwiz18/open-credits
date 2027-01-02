@@ -33,7 +33,8 @@ class Currency extends Entity
             'title' => ['type' => self::STR, 'maxLength' => 100, 'required' => true],
             'prefix' => ['type' => self::STR, 'maxLength' => 25, 'default' => '$'],
             'suffix' => ['type' => self::STR, 'maxLength' => 25, 'default' => ''],
-            'decimals' => ['type' => self::UINT, 'default' => 2],
+            // Balance columns are DECIMAL(10,2).
+            'decimals' => ['type' => self::UINT, 'default' => 2, 'max' => 2],
             'allow_negative' => ['type' => self::BOOL, 'default' => true],
             'active' => ['type' => self::BOOL, 'default' => true],
             'is_primary' => ['type' => self::BOOL, 'default' => false],
